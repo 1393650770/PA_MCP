@@ -150,6 +150,7 @@ class DataSourceRouter:
         self._cache: dict[str, tuple[float, pd.DataFrame]] = {}
         self._last_request_at: dict[str, float] = {}
         self._min_interval = min_source_interval or {}
+        self._throttle_locks: dict[str, asyncio.Lock] = {}
 
         for name, _ in self._sources:
             cfg = (breaker_configs or {}).get(name, CircuitBreakerConfig())
@@ -176,15 +177,22 @@ class DataSourceRouter:
         self._cache[key] = (time.monotonic(), df)
 
     async def _throttle(self, name: str) -> None:
-        """Enforce per-source minimum request interval (anti-ban)."""
+        """Enforce per-source minimum request interval (anti-ban).
+
+        并发安全：装载并发化后多个协程会同时请求同一源，必须用 per-source
+        锁把「读上次时间 → 等待 → 记录本次」变成原子，否则限流失效、
+        请求同时打到源上会触发封禁（这正是熔断的成因）。跨源仍然并发。
+        """
         interval = self._min_interval.get(name, 0.0)
         if interval <= 0:
             return
-        last = self._last_request_at.get(name, 0.0)
-        elapsed = time.monotonic() - last
-        if elapsed < interval:
-            await asyncio.sleep(interval - elapsed)
-        self._last_request_at[name] = time.monotonic()
+        lock = self._throttle_locks.setdefault(name, asyncio.Lock())
+        async with lock:
+            last = self._last_request_at.get(name, 0.0)
+            elapsed = time.monotonic() - last
+            if elapsed < interval:
+                await asyncio.sleep(interval - elapsed)
+            self._last_request_at[name] = time.monotonic()
 
     # ---- Public API ----
 

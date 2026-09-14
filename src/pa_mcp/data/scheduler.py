@@ -547,8 +547,6 @@ class DataUpdateScheduler:
 
         updated = 0
         empty = 0
-        batch_size = 50
-        total_batches = (len(pending) + batch_size - 1) // batch_size or 1
         source_stats: dict[str, int] = {}  # source -> rows served
         failed: list[str] = []
         consecutive_failed = 0
@@ -558,45 +556,72 @@ class DataUpdateScheduler:
             logger.info("Kline already up to date", target=target.isoformat())
             return 0
 
-        for batch_start in range(0, len(pending), batch_size):
-            batch = pending[batch_start:batch_start + batch_size]
-            for sym in batch:
+        # ---- 有界并发拉取（worker 池） ----
+        # 串行逐只拉全市场要 30+ 分钟（增量 1096 只也要 3-8 分钟）。
+        # 并发数可配（scheduler.kline_fetch_concurrency，默认 4），配合 router
+        # 的每源限流（eastmoney 1.2s / ths 0.4s，_throttle 已做并发安全）。
+        # **不要拉满**：请求过密会触发数据源封禁 → 熔断 → "跑到一半退出、
+        # 当天 K 线静默缺失"（2026-09-11 事故）。并发收益来自多源分散与
+        # 网络等待重叠，上限受源限流约束，属预期。
+        concurrency = self._kline_concurrency()
+        queue: asyncio.Queue = asyncio.Queue()
+        for sym in pending:
+            queue.put_nowait(sym)
+        abort = asyncio.Event()  # 只读降级 / 数据源宕机 → 全体 worker 停止
+        processed = 0
+        total = len(pending)
+
+        async def _fetch_one(sym: str):
+            # 增量起点按库内最新日期动态计算：落后多久都能补回
+            # （固定 30 天窗口曾让落后标的永远补不上）
+            base = latest.get(sym)
+            if base is None:
+                start_date = (datetime.now() - timedelta(days=400)).strftime("%Y%m%d")
+            else:
+                # 回退 7 天做重叠：qfq 复权因子重算会改写近期行
+                start_date = (base - timedelta(days=7)).strftime("%Y%m%d")
+            if self._router is not None:
+                df, source_name = await self._router.fetch_daily_kline(
+                    symbol=sym, period="daily",
+                    start_date=start_date, end_date=today,
+                    adjust="qfq",
+                )
+                return sym, df, source_name
+            df = await self._akshare.get_daily_kline(
+                symbol=sym, period="daily",
+                start_date=start_date, end_date=today,
+                adjust="qfq",
+            )
+            return sym, df, "akshare"
+
+        async def _worker() -> None:
+            nonlocal updated, empty, consecutive_failed, processed, read_only_abort
+            while not abort.is_set():
                 try:
-                    # 增量起点按库内最新日期动态计算：落后多久都能补回
-                    # （固定 30 天窗口曾让落后标的永远补不上）
-                    base = latest.get(sym)
-                    if base is None:
-                        start_date = (datetime.now() - timedelta(days=400)).strftime("%Y%m%d")
-                    else:
-                        # 回退 7 天做重叠：qfq 复权因子重算会改写近期行
-                        start_date = (base - timedelta(days=7)).strftime("%Y%m%d")
-
-                    if self._router is not None:
-                        df, source_name = await self._router.fetch_daily_kline(
-                            symbol=sym, period="daily",
-                            start_date=start_date, end_date=today,
-                            adjust="qfq",
-                        )
-                        source_stats[source_name] = source_stats.get(source_name, 0) + len(df)
-                    else:
-                        df = await self._akshare.get_daily_kline(
-                            symbol=sym, period="daily",
-                            start_date=start_date, end_date=today,
-                            adjust="qfq",
-                        )
-
+                    sym = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    _, df, source_name = await _fetch_one(sym)
                     max_d = self._df_max_date(df)
                     if df is not None and not df.empty:
-                        store.insert_df("kline_daily", self._to_table_df(df, "kline_daily"), mode="append")
+                        # DuckDB 写入放线程池：不阻塞事件循环里其他 worker 的抓取
+                        await asyncio.to_thread(
+                            store.insert_df, "kline_daily",
+                            self._to_table_df(df, "kline_daily"), "append")
                         updated += len(df)
+                        source_stats[source_name] = \
+                            source_stats.get(source_name, 0) + len(df)
                         if max_d:
-                            latest[sym] = max(latest[sym], max_d) if latest.get(sym) else max_d
+                            latest[sym] = (max(latest[sym], max_d)
+                                           if latest.get(sym) else max_d)
                     else:
                         # 拉空（停牌/退市/源无此标的）：记 last_date=目标日，
                         # 当天不重试；次日目标日推进后会自然重试。
                         empty += 1
                     # 只有「没抛异常」才写点 —— 失败必须留待下次重试
-                    self._set_checkpoint("kline_daily", sym, max_d or target)
+                    await asyncio.to_thread(
+                        self._set_checkpoint, "kline_daily", sym, max_d or target)
                     consecutive_failed = 0
                 except Exception as e:
                     failed.append(sym)
@@ -609,33 +634,40 @@ class DataUpdateScheduler:
                             symbol=sym, err=err[:160],
                         )
                         read_only_abort = True
-                        break
-                    logger.debug("Kline fetch failed for symbol",
-                                 symbol=sym, error=str(e))
-                    if consecutive_failed >= self.MAX_CONSECUTIVE_FAILURES:
+                        abort.set()
+                    elif consecutive_failed >= self.MAX_CONSECUTIVE_FAILURES:
+                        # 并发下"连续"计数是近似值（多 worker 交错完成），
+                        # 但语义保持：短窗口内大量失败 ≈ 数据源宕机
                         logger.warning(
                             "Kline source down, aborting phase",
                             consecutive_failed=consecutive_failed,
-                            processed=batch_start + batch.index(sym) + 1,
+                            processed=processed,
                         )
-                        break
+                        abort.set()
+                finally:
+                    processed += 1
+                    queue.task_done()
 
-            if read_only_abort:
-                break
-
-            if consecutive_failed >= self.MAX_CONSECUTIVE_FAILURES:
-                break
-
-            batch_num = batch_start // batch_size + 1
-            pct = (batch_start + len(batch)) / len(pending) * 100
+        worker_count = max(1, min(concurrency, len(pending)))
+        workers = [asyncio.create_task(_worker())
+                   for _ in range(worker_count)]
+        logger.info("Kline fetch workers started",
+                    workers=worker_count, pending=total)
+        while not all(w.done() for w in workers):
+            await asyncio.sleep(5)
             logger.info(
-                "Kline batch progress",
-                batch=f"{batch_num}/{total_batches}",
-                progress_pct=round(pct, 1),
+                "Kline progress",
+                processed=f"{processed}/{total}",
+                progress_pct=round(processed / total * 100, 1),
                 updated_so_far=updated, empty_so_far=empty,
                 failed_so_far=len(failed),
             )
-            await asyncio.sleep(1)  # Rate limiting
+        for w in workers:  # worker 内部已捕获所有异常，这里仅收尾
+            try:
+                await w
+            except Exception as e:  # noqa: BLE001
+                logger.error("Kline worker crashed", error=str(e)[:160])
+                failed.append("*worker*")
 
         coverage = round((len(pending) - len(failed)) / len(pending) * 100, 1)
         logger.info(
@@ -739,6 +771,19 @@ class DataUpdateScheduler:
 
     # 连续失败熔断阈值（源整体挂掉时避免全池空转拖死 pipeline）
     MAX_CONSECUTIVE_FAILURES = 20
+
+    @staticmethod
+    def _kline_concurrency() -> int:
+        """日线拉取并发数（配置 scheduler.kline_fetch_concurrency，默认 4）。
+
+        读配置失败时回退 4 —— 比串行快，又不至于触发数据源封禁。
+        """
+        try:
+            from pa_mcp.config import get_settings
+            return max(1, int(
+                get_settings().scheduler.kline_fetch_concurrency))
+        except Exception:  # noqa: BLE001
+            return 4
 
     # 写锁等待预算（秒）。DuckDB 单文件排他锁：多个 cron 会话（尤其是
     # 机器休眠后所有错过任务被同时补跑）各起一个 MCP Server 时，后到者会

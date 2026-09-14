@@ -63,6 +63,10 @@ class SchedulerSettings(BaseModel):
     retry_backoff: Literal["linear", "exponential"] = "linear"
     precompute_indicators: bool = True
     precompute_signals: bool = True
+    # 日线拉取并发数。串行拉全市场要 30+ 分钟；并发 4-6 配合每源限流
+    # （eastmoney 1.2s / ths 0.4s）可到 8-10 分钟。再大会触发数据源封禁
+    # —— 正是"跑到一半熔断退出、当天 K 线静默缺失"的成因，别拉满。
+    kline_fetch_concurrency: int = Field(default=4, ge=1, le=12)
 
 
 class SentimentSettings(BaseModel):
