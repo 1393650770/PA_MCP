@@ -537,17 +537,31 @@ class DuckDBStore:
                 return False
             time.sleep(min(5.0, max(0.5, deadline - time.monotonic())))
 
-    def _ensure_writable(self, action: str) -> None:
-        """写操作前置检查：只读降级模式下给出可行动的明确报错。"""
+    def _ensure_writable(self, action: str, wait_seconds: float = 8.0) -> None:
+        """写操作前置检查：只读降级时**先尝试自动恢复**，恢复不了才报错。
+
+        交互式写（用户登记持仓/自选）经常撞上"另一个进程正占着库"的窗口期
+        —— UI 面板或收盘调度器一跑就是几十秒。旧逻辑直接抛「只读降级」错，
+        用户只能过几分钟手动重试（真实案例：早上加持仓失败，收盘后才补录成功）。
+        现在默认先自动恢复 8s（关掉只读连接 → 重新抢写锁），绝大多数错峰
+        冲突就地化解；调度器等长任务用 ensure_writable() 自带更长预算。
+        """
+        with self._lock:
+            self.connect()
+            if not self.read_only:
+                return
+        # 只读降级 → 尝试恢复（ensure_writable 自带关开重试与锁管理）
+        if wait_seconds > 0 and self.ensure_writable(wait_seconds):
+            return
         with self._lock:
             self.connect()
             if self.read_only:
                 raise RuntimeError(
                     f"无法执行写操作（{action}）：当前为只读降级模式，"
-                    f"数据库文件被其他进程占用: {self.db_path}\n"
+                    f"数据库文件被其他进程占用超过 {wait_seconds:.0f}s: {self.db_path}\n"
                     f"原因: DuckDB 单文件排他锁，同一时间只允许一个写进程。\n"
-                    f"解决: 关闭占用进程（UI / 调度器 / 其他 MCP Server）后重试。"
-                )
+                    f"解决: 关闭占用进程（UI / 调度器 / 其他 MCP Server）后重试；"
+                    f"占用通常是几十秒级的任务，稍等重试即可。")
 
     def close(self) -> None:
         """Close the database connection (线程安全)."""
@@ -693,13 +707,16 @@ class DuckDBStore:
             mode: 'append' (default) or 'replace'
         """
         with self._lock:
-            conn = self.connect()
+            self.connect()
 
             if df.empty:
                 logger.debug("insert_df skipped: empty DataFrame", table=table_name)
                 return
 
             self._ensure_writable(f"insert_df → {table_name}")
+            # 注意：_ensure_writable 可能关掉只读连接重开（自动恢复），
+            # 必须在恢复**之后**再取连接，否则用的是已关闭的旧连接。
+            conn = self.connect()
 
             # Validate table exists
             if not self.table_exists(table_name):
@@ -736,8 +753,9 @@ class DuckDBStore:
         then renames for zero-downtime swap.
         """
         with self._lock:
-            conn = self.connect()
+            self.connect()
             self._ensure_writable(f"swap_table → {table_name}")
+            conn = self.connect()  # 恢复可能重开连接，恢复后再取
             new_table = f"{table_name}_new"
             shadow_table = f"{table_name}_old"
 

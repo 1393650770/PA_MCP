@@ -295,6 +295,33 @@ def _response(
     }
 
 
+# ---- Helper: 交互式写工具的写锁前置 ----
+
+
+async def _ensure_store_writable(timeout: float = 60.0) -> Optional[str]:
+    """交互式写工具（持仓/自选等）前置：确保拿到 DuckDB 写锁。
+
+    真实事故：用户早上登记持仓，恰逢 UI 面板/收盘调度器占用数据库，
+    MCP Server 被降级只读 → 写入直接被拒，用户只能等收盘后补录。
+    本前置在只读降级时关掉连接重开抢锁（最多等 timeout 秒）——
+    占用通常是几十秒级的错峰任务，等一等就能就地写成功，而不是让用户失败重试。
+
+    Returns:
+        None = 可写；str = 可行动的错误信息（调用方直接作为 error 返回）。
+    """
+    if not _store:
+        return "数据层未初始化（store 为空）"
+    ok = await asyncio.to_thread(_store.ensure_writable, timeout)
+    if not ok:
+        return (
+            f"数据库写锁被其他进程占用超过 {timeout:.0f}s，本次写入未执行。"
+            f"原因: DuckDB 单文件排他锁（通常是 UI 面板或收盘调度器正在跑，"
+            f"占用是几十秒~几分钟级的）。请稍后重试；若反复出现，"
+            f"先关闭占用进程再操作。"
+        )
+    return None
+
+
 # ---- Helper: Data source fallback ----
 
 
@@ -1874,6 +1901,10 @@ async def portfolio_add(symbol: str, cost: float, shares: int,
         plan_reason: 买入理由（可选，复盘用）
     """
     try:
+        # 写锁前置：撞上 UI/调度器占库时等待恢复，而不是直接失败
+        err = await _ensure_store_writable()
+        if err:
+            return _response(success=False, error=err, error_type="LOCK_CONTENTION")
         if shares < 100 or shares % 100 != 0:
             return _response(success=False, error="Shares must be at least 100 and multiples of 100", error_type="INVALID_PARAM")
         # 计划字段兼容旧表
@@ -1929,6 +1960,9 @@ async def portfolio_remove(symbol: str) -> dict[str, Any]:
         symbol: Stock code (e.g., '600664') — 持仓代码
     """
     try:
+        err = await _ensure_store_writable()
+        if err:
+            return _response(success=False, error=err, error_type="LOCK_CONTENTION")
         if _store and _store.table_exists("portfolio"):
             _store.execute("DELETE FROM portfolio WHERE symbol = ?",
                            [symbol.strip()])
@@ -1951,6 +1985,9 @@ async def watchlist_add(symbol: str) -> dict[str, Any]:
         symbol: Stock code (e.g., '000001')
     """
     try:
+        err = await _ensure_store_writable()
+        if err:
+            return _response(success=False, error=err, error_type="LOCK_CONTENTION")
         if _store:
             _store.execute("""
                 CREATE TABLE IF NOT EXISTS watchlist (
@@ -1990,6 +2027,9 @@ async def watchlist_remove(symbol: str) -> dict[str, Any]:
         symbol: Stock code to remove
     """
     try:
+        err = await _ensure_store_writable()
+        if err:
+            return _response(success=False, error=err, error_type="LOCK_CONTENTION")
         if _store and _store.table_exists("watchlist"):
             _store.execute("DELETE FROM watchlist WHERE symbol = ?", [symbol])
             return _response(data={"symbol": symbol, "status": "removed"})
