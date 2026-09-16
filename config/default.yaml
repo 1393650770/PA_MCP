@@ -36,6 +36,16 @@ scheduler:
   retry_backoff: linear
   precompute_indicators: true
   precompute_signals: true
+  # 日线拉取并发数（别拉满：请求过密会触发数据源封禁 → 熔断 → 静默缺数据）
+  kline_fetch_concurrency: 4
+  # 资金流并发数与**全局**最小请求间隔。并发只用来重叠网络等待，
+  # 不提高打向东财的请求密度；间隔越小越快但越容易被封。
+  capital_flow_concurrency: 4
+  capital_flow_min_interval: 0.8
+  # 单阶段墙钟预算（秒），0 = 不限。卡死的阶段会被掐断以保证后续阶段能跑。
+  # 1800 是折中：日常增量各阶段 <15 分钟；force_full 的全市场资金流会被掐断
+  # （设计意图，全量重跑用 CLI 并把这里设 0）
+  phase_timeout_seconds: 1800
 
 sentiment:
   model: bardsai/finance-sentiment-zh-base

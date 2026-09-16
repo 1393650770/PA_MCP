@@ -67,6 +67,23 @@ class SchedulerSettings(BaseModel):
     # （eastmoney 1.2s / ths 0.4s）可到 8-10 分钟。再大会触发数据源封禁
     # —— 正是"跑到一半熔断退出、当天 K 线静默缺失"的成因，别拉满。
     kline_fetch_concurrency: int = Field(default=4, ge=1, le=12)
+    # 资金流拉取并发数。东财个股资金流串行实测 2.8s/只，1097 只要 ~50 分钟，
+    # 一个人就吃掉整个 cron 窗口（后面的 index/sentiment/sector 永远轮不到）。
+    # 并发 4 → 约 13 分钟。适配器本身没有限流，并发由调度器的每源最小间隔约束。
+    capital_flow_concurrency: int = Field(default=4, ge=1, le=12)
+    # 资金流全局最小请求间隔（秒）。串行时代是 1.2s（≈0.83 req/s）。
+    # 并发生效后这个是全局闸：实际吞吐 ≈ 1/interval req/s（并发只用来重叠
+    # 网络等待，不提高打向源的请求密度）。0.8s ≈ 1.25 req/s，比历史密度高 50%，
+    # 换来 ~3.5x 提速，是封禁风险与耗时的折中。别调到 0.3 以下。
+    capital_flow_min_interval: float = Field(default=0.8, ge=0.1, le=5.0)
+    # 单阶段墙钟预算（秒）。超过即判超时并继续下一阶段 —— 防止某个阶段
+    # （网络卡死/源无限重试）把后续阶段全部饿死。0 = 不限制。
+    # 1800s 是"抓真卡死"与"别误杀长阶段"的折中：日常增量各阶段都在 15 分钟内，
+    # 而 force_full 的全市场资金流（~65 分钟）会被刻意掐断 —— 那是设计意图，
+    # 全量重跑请用 CLI 并把这里调到 0。
+    # 注意：这挡不住调用方（MCP 客户端/cron）从外部杀进程，所以阶段顺序
+    # 依然按"重要且便宜的先跑"排列，双保险。
+    phase_timeout_seconds: int = Field(default=1800, ge=0)
 
 
 class SentimentSettings(BaseModel):

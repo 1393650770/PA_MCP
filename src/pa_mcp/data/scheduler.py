@@ -1,13 +1,16 @@
 # [AI:BEGIN]
 # PA_MCP - Data Layer: Daily Update Scheduler Pipeline
-# 11-phase pipeline: calendar → basic info → daily kline → minute kline →
-# financials → capital flow → dragon tiger → technical indicators →
-# index daily → sentiment → sector rotation
+# 11-phase pipeline: calendar → basic info → daily kline → index daily →
+# sentiment → sector → minute kline → financials → capital flow →
+# dragon tiger → technical indicators
+# 顺序原则：**又快又决定「数据新不新鲜」的先跑**（index/sentiment/sector 各
+# 只要几秒），慢的、可重算的放后面。理由见 run() 里 phases 处的注释。
 # [AI:END]
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 import sys
 from dataclasses import dataclass, field
@@ -126,18 +129,25 @@ class DataUpdateScheduler:
         t0 = time.monotonic()
         report = PipelineReport()
 
+        # 顺序原则：**又快又影响新鲜度判断的先跑**。
+        # 历史教训（2026-09-16）：资金流阶段串行要 ~50 分钟，而 index/sentiment/
+        # sector 排在它后面，于是任何一次调用方超时（MCP 客户端/cron 中断）
+        # 都会让这三个阶段整周轮不到 —— index_daily 停在 09-10、sentiment 停在
+        # 09-11，表现出来却像"数据源坏了"。实测这三个阶段分别只要 2.4s/1.6s/几十秒，
+        # 提前到日线之后即可保证：管线哪怕被截断，关键表也一定是当天的。
+        # 慢的、可重算的（分钟线/财务/资金流/龙虎榜/指标缓存）放后面。
         phases = [
             ("1_calendar", self._update_calendar, True),
             ("2_stock_basic", self._update_stock_basic, True),
             ("3_daily_kline", self._update_daily_kline, True),
-            ("4_minute_kline", self._update_minute_kline, True),
-            ("5_financials", self._update_financials, True),
-            ("6_capital_flow", self._update_capital_flow, True),
-            ("7_dragon_tiger", self._update_dragon_tiger, True),
-            ("8_indicators", self._update_indicators, True),
-            ("9_index_daily", self._update_index_daily, True),
-            ("10_sentiment", self._update_sentiment, True),
-            ("11_sector", self._update_sector, True),
+            ("4_index_daily", self._update_index_daily, True),
+            ("5_sentiment", self._update_sentiment, True),
+            ("6_sector", self._update_sector, True),
+            ("7_minute_kline", self._update_minute_kline, True),
+            ("8_financials", self._update_financials, True),
+            ("9_capital_flow", self._update_capital_flow, True),
+            ("10_dragon_tiger", self._update_dragon_tiger, True),
+            ("11_indicators", self._update_indicators, True),
         ]
 
         for phase_name, phase_func, is_implemented in phases:
@@ -197,10 +207,14 @@ class DataUpdateScheduler:
     ) -> PhaseResult:
         """Execute a phase with retry logic."""
         last_error: Optional[str] = None
+        timeout = self._phase_timeout()
         for attempt in range(self._retry_count + 1):
             t0 = time.monotonic()
             try:
-                rows = await func(force_full)
+                if timeout and timeout > 0:
+                    rows = await asyncio.wait_for(func(force_full), timeout=timeout)
+                else:
+                    rows = await func(force_full)
                 elapsed = time.monotonic() - t0
                 # 0 rows is suspicious for required phases — but not an error
                 # (could genuinely be no new data on weekends)
@@ -212,6 +226,14 @@ class DataUpdateScheduler:
                 )
             except CapabilityMissingError:
                 raise  # 配置缺能力 — 不重试，直接上抛给 run() 标记 SKIPPED
+            except (asyncio.TimeoutError, TimeoutError):
+                # 阶段卡死（网络挂起/源无限重试）：吃掉整个窗口会饿死后面所有
+                # 阶段。判超时并继续 —— 重试也没意义，直接跳出。
+                last_error = (
+                    f"阶段超过墙钟预算 {timeout}s 未结束，已放弃（后续阶段继续）"
+                )
+                logger.error("Phase timed out", phase=name, budget_seconds=timeout)
+                break
             except Exception as e:
                 last_error = str(e)
                 if attempt < self._retry_count:
@@ -653,15 +675,32 @@ class DataUpdateScheduler:
                    for _ in range(worker_count)]
         logger.info("Kline fetch workers started",
                     workers=worker_count, pending=total)
-        while not all(w.done() for w in workers):
-            await asyncio.sleep(5)
-            logger.info(
-                "Kline progress",
-                processed=f"{processed}/{total}",
-                progress_pct=round(processed / total * 100, 1),
-                updated_so_far=updated, empty_so_far=empty,
-                failed_so_far=len(failed),
-            )
+        # 轮询粒度 0.5s（不是 5s）：短任务不该为了打日志多等 5 秒
+        next_log = 0.0
+        try:
+            while not all(w.done() for w in workers):
+                await asyncio.sleep(0.5)
+                now = time.monotonic()
+                if now < next_log:
+                    continue
+                next_log = now + 5
+                logger.info(
+                    "Kline progress",
+                    processed=f"{processed}/{total}",
+                    progress_pct=round(processed / total * 100, 1),
+                    updated_so_far=updated, empty_so_far=empty,
+                    failed_so_far=len(failed),
+                )
+        except asyncio.CancelledError:
+            # 被阶段墙钟预算（或调用方）掐断时必须显式收掉 worker ——
+            # 否则它们会变成孤儿任务继续打 HTTP、往 DuckDB 写，而 store 是
+            # 单连接，孤儿写会和后续 phase 抢连接。
+            abort.set()
+            for w in workers:
+                w.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.wait(workers, timeout=10)
+            raise
         for w in workers:  # worker 内部已捕获所有异常，这里仅收尾
             try:
                 await w
@@ -784,6 +823,35 @@ class DataUpdateScheduler:
                 get_settings().scheduler.kline_fetch_concurrency))
         except Exception:  # noqa: BLE001
             return 4
+
+    @staticmethod
+    def _capital_flow_concurrency() -> int:
+        """资金流拉取并发数（scheduler.capital_flow_concurrency，默认 4）。"""
+        try:
+            from pa_mcp.config import get_settings
+            return max(1, int(
+                get_settings().scheduler.capital_flow_concurrency))
+        except Exception:  # noqa: BLE001
+            return 4
+
+    @staticmethod
+    def _capital_flow_min_interval() -> float:
+        """资金流全局最小请求间隔（秒），配置缺失时回退 0.8。"""
+        try:
+            from pa_mcp.config import get_settings
+            return max(0.1, float(
+                get_settings().scheduler.capital_flow_min_interval))
+        except Exception:  # noqa: BLE001
+            return 0.8
+
+    @staticmethod
+    def _phase_timeout() -> int:
+        """单阶段墙钟预算（秒），0 = 不限（scheduler.phase_timeout_seconds）。"""
+        try:
+            from pa_mcp.config import get_settings
+            return max(0, int(get_settings().scheduler.phase_timeout_seconds))
+        except Exception:  # noqa: BLE001
+            return 900
 
     # 写锁等待预算（秒）。DuckDB 单文件排他锁：多个 cron 会话（尤其是
     # 机器休眠后所有错过任务被同时补跑）各起一个 MCP Server 时，后到者会
@@ -1166,14 +1234,20 @@ class DataUpdateScheduler:
         return records
 
     async def _update_capital_flow(self, force_full: bool) -> int:
-        """Update daily fund flow (个股资金流) via EastMoney (限流 1.2s)."""
+        """Update daily fund flow (个股资金流) via EastMoney — 有界并发。
+
+        并发数与最小请求间隔见 scheduler.capital_flow_concurrency /
+        capital_flow_min_interval。串行时代 2.8s/只 ≈ 50 分钟，是整条管线
+        最大的时间黑洞，详见下方 worker 池处的注释。
+        """
         from pa_mcp.data.sources.eastmoney_adapter import EastMoneyAdapter
 
         if self._router is None:
             raise RuntimeError("Router required for fund flow update")
 
-        # 取股票池：force_full → 全市场；增量 → 库内已有（东财限流 1.2s/只，
-        # 全市场 5554 只 ≈ 2 小时必然拖死 cron；库内 ~900 只 ≈ 18 分钟可完成）
+        # 取股票池：force_full → 全市场；增量 → 库内已有。
+        # 全市场 5554 只即使并发 4 路也要 ~65 分钟，必然拖死 cron，
+        # 所以默认只跑库内增量池（~1100 只 ≈ 14 分钟）。
         try:
             if force_full:
                 basic_df = self._store.query_df(
@@ -1194,56 +1268,140 @@ class DataUpdateScheduler:
             "Fund flow start", target=target.isoformat(),
             total=len(symbols), skipped=skipped, pending=len(pending),
         )
+        if not pending:
+            logger.info("Fund flow already up to date", target=target.isoformat())
+            return 0
 
-        adapter = EastMoneyAdapter()
         updated = 0
         empty = 0
         failed = 0
         consecutive_failed = 0
+
+        # ---- 有界并发拉取（worker 池）----
+        # 串行实测 2.8s/只（1.2s 限流 sleep + ~1.6s 网络），1097 只 ≈ 50 分钟，
+        # 一个人吃掉整个 cron 窗口，后面的阶段全部轮不到（2026-09-16 事故：
+        # index_daily 停在 09-10、sentiment 停在 09-11，看起来像"数据源坏了"，
+        # 其实是被这个阶段饿死）。
+        #
+        # 限流语义：间隔是**全局**的（不是每 worker），并发只用来重叠网络等待，
+        # 不提高打向东财的请求密度 —— 提高密度会触发封禁 → 熔断 → 静默缺数据。
+        concurrency = self._capital_flow_concurrency()
+        min_interval = self._capital_flow_min_interval()
+        gate_lock = asyncio.Lock()
+        next_slot = 0.0
+
+        queue: asyncio.Queue = asyncio.Queue()
+        for sym in pending:
+            queue.put_nowait(sym)
+        abort = asyncio.Event()
+        processed = 0
+        total = len(pending)
+
+        async def _throttle() -> None:
+            """全局最小间隔闸：保证任意两次请求间隔 >= min_interval。"""
+            nonlocal next_slot
+            async with gate_lock:
+                now = time.monotonic()
+                wait = next_slot - now
+                if wait > 0:
+                    # 先占好时间槽再放行，避免等待期间被其他 worker 插队
+                    next_slot = next_slot + min_interval
+                else:
+                    next_slot = now + min_interval
+            if wait > 0:
+                await asyncio.sleep(wait)
+
+        async def _worker() -> None:
+            nonlocal updated, empty, failed, consecutive_failed, processed
+            # 每个 worker 独享适配器：避免共享 httpx 客户端与粘滞域名
+            # （_host）在并发下互相踩踏
+            adapter = EastMoneyAdapter()
+            try:
+                while not abort.is_set():
+                    try:
+                        sym = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    try:
+                        await _throttle()
+                        # 多取几天：既补当日，也顺带回填前几天可能的缺口
+                        df = await adapter.get_stock_fund_flow(
+                            sym, days=self.FUND_FLOW_LOOKBACK_DAYS)
+                        max_d = self._df_max_date(df, "trade_date")
+                        if not df.empty:
+                            await asyncio.to_thread(
+                                self._store.insert_df,
+                                "fund_flow_daily",
+                                self._to_table_df(df, "fund_flow_daily"),
+                                "append",  # 幂等 upsert（主键冲突自动覆盖）
+                            )
+                            updated += len(df)
+                        else:
+                            empty += 1
+                        # 与 kline 同款语义：只有没抛异常才写点；拉空记目标日，
+                        # 当日不重试、次日目标日推进后自然重试。
+                        await asyncio.to_thread(
+                            self._set_checkpoint, "fund_flow", sym,
+                            max_d or target)
+                        consecutive_failed = 0
+                    except Exception:
+                        failed += 1
+                        consecutive_failed += 1
+                        if consecutive_failed >= 15:
+                            # 东财断连熔断：短窗口内连续 15 只失败即停
+                            # （并发下"连续"是近似值，语义同 kline）
+                            logger.warning(
+                                "Fund flow source down, aborting phase",
+                                consecutive_failed=consecutive_failed,
+                                processed=processed,
+                            )
+                            abort.set()
+                    finally:
+                        processed += 1
+                        queue.task_done()
+            finally:
+                await adapter.close()
+
+        worker_count = max(1, min(concurrency, len(pending)))
+        workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+        logger.info("Fund flow workers started", workers=worker_count,
+                    pending=total, min_interval=min_interval)
+        # 轮询粒度 0.5s（不是 5s）：短任务（增量几百只）不该为了打日志多等
+        next_log = 0.0
         try:
-            for i, sym in enumerate(pending):
-                try:
-                    # 多取几天：既补当日，也顺带回填前几天可能的缺口
-                    df = await adapter.get_stock_fund_flow(sym, days=self.FUND_FLOW_LOOKBACK_DAYS)
-                    max_d = self._df_max_date(df, "trade_date")
-                    if not df.empty:
-                        self._store.insert_df(
-                            "fund_flow_daily",
-                            self._to_table_df(df, "fund_flow_daily"),
-                            mode="append",  # 幂等 upsert（主键冲突自动覆盖）
-                        )
-                        updated += len(df)
-                    else:
-                        empty += 1
-                    consecutive_failed = 0
-                    # 与 kline 同款语义：只有没抛异常才写点；拉空记目标日，
-                    # 当日不重试、次日目标日推进后自然重试。
-                    self._set_checkpoint("fund_flow", sym, max_d or target)
-                except Exception:
-                    failed += 1
-                    consecutive_failed += 1
-                    if consecutive_failed >= 15:
-                        # 东财断连熔断：连续 15 只失败即停（避免 5554 只
-                        # 空转 2 小时拖死 pipeline——之前静默失败的元凶）
-                        logger.warning(
-                            "Fund flow source down, aborting phase",
-                            consecutive_failed=consecutive_failed,
-                            processed=i + 1,
-                        )
-                        break
-                if (i + 1) % 50 == 0:
-                    logger.info(
-                        "Fund flow progress",
-                        done=i + 1, total=len(pending),
-                        updated=updated, empty=empty, failed=failed,
-                    )
-                await asyncio.sleep(1.2)  # 东财限流
-        finally:
-            await adapter.close()
+            while not all(w.done() for w in workers):
+                await asyncio.sleep(0.5)
+                now = time.monotonic()
+                if now < next_log:
+                    continue
+                next_log = now + 5
+                logger.info(
+                    "Fund flow progress",
+                    done=processed, total=total,
+                    progress_pct=round(processed / total * 100, 1),
+                    updated=updated, empty=empty, failed=failed,
+                )
+        except asyncio.CancelledError:
+            # 被阶段墙钟预算（或调用方）掐断时必须显式收掉 worker ——
+            # 否则它们会变成孤儿任务继续打东财、往 DuckDB 写（store 单连接，
+            # 孤儿写会和后续 phase 抢连接）。
+            abort.set()
+            for w in workers:
+                w.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.wait(workers, timeout=10)
+            raise
+        for w in workers:  # worker 内部已捕获所有异常，这里仅收尾
+            try:
+                await w
+            except Exception as e:  # noqa: BLE001
+                logger.error("Fund flow worker crashed", error=str(e)[:160])
+                failed += 1
 
         logger.info(
             "Fund flow updated",
             stocks_updated=updated, empty=empty, failed=failed,
+            coverage_pct=round((total - failed) / total * 100, 1) if total else 0.0,
         )
         return updated
 
