@@ -1086,9 +1086,32 @@ class PredictionService:
             return "hit" if actual < 0 else "miss"
         return "ambiguous"
 
+    # 本地库有多少行以上就认为够用（覆盖 predict_date + horizon 的窗口）
+    MIN_LOCAL_ROWS = 20
+
     async def _fetch_kline(self, symbol: str, store,
                            kline_provider=None) -> Optional[pd.DataFrame]:
-        """取个股日线（外部回调优先（支持 async），否则查表）。"""
+        """取个股日线：**先查本地库**，本地没有/数据不足才走外部回调。
+
+        为什么必须本地优先：server.evaluate_predictions 传进来的回调是
+        `_get_kline_fallback`（多源 router，纯网络）。旧行为"外部回调优先"
+        导致回填时要为**每一只** pending 标的各跑一次网络拉取 —— 东财被限流时
+        每只还要跑完整降级链，几十次调用必然把 MCP 客户端拖到超时，
+        结果**一条都回填不了**（实测：66 条 pending 从 08-16 一直挂到 09-19，
+        `evaluate_predictions` 连续两次超时）。而这些标的本地库里本来就有
+        全量日线，查表只要毫秒级。
+        """
+        local_df = None
+        try:
+            local_df = store.query_df(
+                "SELECT date, open, high, low, close, volume FROM kline_daily "
+                "WHERE symbol = ? ORDER BY date", [symbol])
+        except Exception:
+            local_df = None
+        if local_df is not None and not local_df.empty \
+                and len(local_df) >= self.MIN_LOCAL_ROWS:
+            return local_df
+
         if kline_provider is not None:
             try:
                 df = kline_provider(symbol)
@@ -1098,14 +1121,9 @@ class PredictionService:
                     return df
             except Exception:
                 pass
-        try:
-            df = store.query_df(
-                "SELECT date, open, high, low, close, volume FROM kline_daily "
-                "WHERE symbol = ? ORDER BY date", [symbol])
-            if not df.empty:
-                return df
-        except Exception:
-            pass
+        # 本地有但行数不足（新股）—— 聊胜于无
+        if local_df is not None and not local_df.empty:
+            return local_df
         return None
 
     @staticmethod
