@@ -82,6 +82,21 @@ class AShareTradeCalendar:
             d = d - timedelta(days=1)
         return d
 
+    def latest_trading_day(self, on_or_before: Optional[date] = None) -> date:
+        """返回 **不晚于** on_or_before 的最近一个交易日（含当天本身）。
+
+        与 prev_trading_day 的区别：prev 是**严格早于** d，这个是 <= d。
+        求"应到达的交易日"必须用这个口径 —— 收盘后今天本身就是交易日。
+        """
+        if on_or_before is None:
+            on_or_before = date.today()
+        d = on_or_before
+        for _ in range(30):  # 最长跨越春节/国庆连休
+            if self.is_trading_day(d):
+                return d
+            d = d - timedelta(days=1)
+        return on_or_before
+
     def trading_days_between(self, start: date, end: date) -> list[date]:
         """Get all trading days between start and end (inclusive)."""
         days: list[date] = []

@@ -3993,7 +3993,9 @@ async def data_freshness_check() -> dict[str, Any]:
         hint: 可执行的处置建议
     """
     try:
+        from datetime import date as _date
         from datetime import datetime as _dt
+        from datetime import timedelta as _td
 
         from pa_mcp.config import get_settings
         from pa_mcp.data.store import DuckDBStore
@@ -4013,15 +4015,27 @@ async def data_freshness_check() -> dict[str, Any]:
                 except Exception:
                     return ""
 
-            # 应到达交易日：15:00 前用上一交易日，收盘后用当日
+            # 应到达交易日：15:00 前用上一交易日，收盘后用当日。
+            # 基准**不能只取库内 trade_calendar** —— 那张表本身就是 pipeline
+            # 写的，写不进去（DuckDB 排他锁被占 → 只读降级）时它会冻结在旧日期，
+            # 于是"应到日"跟着停更，所有表都判定为新鲜，滞后被彻底抹平
+            # （2026-09-17/18：日历冻在 09-16，两个交易日没入库却 fresh=true）。
+            # 代码内日历不依赖数据库，用它做下限，库内日历更晚则取库内。
             now_hm = _dt.now().hour * 60 + _dt.now().minute
-            expected = _scalar(
+            _today_d = _dt.now().date()
+            anchor = (_today_d if now_hm >= 15 * 60 + 5
+                      else _today_d - _td(days=1))
+            try:
+                from pa_mcp.backtest.calendar import get_calendar
+                expected = get_calendar().latest_trading_day(anchor).isoformat()
+            except Exception:
+                expected = ""
+            _tbl = _scalar(
                 "SELECT CAST(MAX(date) AS VARCHAR) FROM trade_calendar "
                 "WHERE is_trading_day = TRUE AND CAST(date AS VARCHAR) <= ?",
-                [today if now_hm >= 15 * 60 + 5 else
-                 _scalar("SELECT CAST(MAX(date) AS VARCHAR) FROM trade_calendar "
-                         "WHERE is_trading_day = TRUE AND CAST(date AS VARCHAR) < ?",
-                         [today]) or today])
+                [anchor.isoformat()])
+            if _tbl and _tbl > expected:
+                expected = _tbl
 
             def _stale(last: str) -> int:
                 if not last or not expected or last >= expected:
@@ -4031,9 +4045,20 @@ async def data_freshness_check() -> dict[str, Any]:
                     "AND CAST(date AS VARCHAR) > ? AND CAST(date AS VARCHAR) <= ?",
                     [last, expected])
                 try:
-                    return int(n)
+                    cnt = int(n)
                 except Exception:
-                    return 0
+                    cnt = 0
+                if cnt <= 0:
+                    # 库内日历缺这一段（表冻结时正是如此）→ 用代码内日历补算。
+                    # 绝不能返回 0，否则"落后 N 天"又被抹平成 0。
+                    try:
+                        from pa_mcp.backtest.calendar import get_calendar
+                        cnt = len(get_calendar().trading_days_between(
+                            _date.fromisoformat(last) + _td(days=1),
+                            _date.fromisoformat(expected)))
+                    except Exception:
+                        cnt = 1
+                return max(cnt, 1)
 
             tables: dict[str, dict[str, Any]] = {}
             for t, col in (("kline_daily", "date"), ("index_daily", "date"),

@@ -944,36 +944,40 @@ class DataUpdateScheduler:
 
         收盘前（15:00 前）不把今天算作目标日——当日行情尚未定稿，
         否则会把 last_date 记成今天而漏掉真正需要补的数据。
+
+        为什么必须有「代码内日历」兜底：trade_calendar 表本身是靠 pipeline
+        写的，一旦写不进去（DuckDB 排他锁被占 → 只读降级，典型场景是机器休眠后
+        openclaw 把十几个任务在同一秒补跑），表就冻结在旧日期；而本函数又拿它
+        当基准 → 目标日停更 → 所有 phase 判定 "last_date >= target" 直接跳过
+        → 0 行 → data_freshness_check() 拿同一个日期做基准也报 fresh=true。
+        数据静默停更，而自查永远发现不了（2026-09-17/18 事故：日历冻在 09-16，
+        两个交易日没入库却显示一切正常）。代码内日历不依赖数据库，可破这个环。
         """
         today = datetime.now().date()
+        # 收盘前（15:00 前）不把今天算作目标日
+        anchor = today if datetime.now().hour >= 15 else today - timedelta(days=1)
+
         target: Optional[date] = None
+        # 1) 代码内日历（无 DB 依赖）—— 权威下限
+        try:
+            from pa_mcp.backtest.calendar import get_calendar
+            target = get_calendar().latest_trading_day(anchor)
+        except Exception:
+            target = None
+        # 2) 库内日历可能更全，取更晚的那个
         try:
             df = self._store.query_df(
                 "SELECT MAX(date) FROM trade_calendar "
                 "WHERE is_trading_day AND date <= ?",
-                [today],
+                [anchor],
             )
             if not df.empty:
-                target = self._as_date(df.iloc[0, 0])
+                t = self._as_date(df.iloc[0, 0])
+                if t is not None and (target is None or t > target):
+                    target = t
         except Exception:
-            target = None
-        if target is None:
-            target = today
-
-        if target >= today and datetime.now().hour < 15:
-            try:
-                prev = self._store.query_df(
-                    "SELECT MAX(date) FROM trade_calendar "
-                    "WHERE is_trading_day AND date < ?",
-                    [today],
-                )
-                if not prev.empty:
-                    p = self._as_date(prev.iloc[0, 0])
-                    if p is not None:
-                        target = p
-            except Exception:
-                pass
-        return target
+            pass
+        return target or anchor
 
     def _split_pending(self, job: str, symbols: list[str], target: date,
                        always: Optional[set[str]] = None,
