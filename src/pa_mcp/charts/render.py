@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+import functools
 import hashlib
 import os
 import threading
@@ -26,6 +28,12 @@ logger = structlog.get_logger(__name__)
 MAX_BYTES = 30 * 1024 * 1024     # 30MB，QQBot 图片上限
 DEFAULT_RETENTION = 30           # 保留最近 N 张
 WIDTH, HEIGHT, SCALE = 1280, 720, 2  # 默认 ~1600x900 高清
+
+# 单张出图的墙钟预算（秒）。常驻 chromium 正常时：冷启动首图 ~17s、后续 ~1.2s。
+# 一旦常驻服务没起来，plotly 会退化成"每张图启停一次 chromium"（实测 60~380s/张），
+# 两张图就能拖 10 分钟以上 —— 这正是"图表生成失败、等十分钟不恢复"的成因。
+# 60s 足够覆盖冷启动，又能及时掐住退化路径。
+EXPORT_TIMEOUT_SECONDS = 60.0
 
 # 进程内常驻的 chrome 导出服务。plotly 6 + kaleido 1.x 的默认导出路径
 # 每次 to_image 都会重新起停一个 chromium —— 实测单图 60~380s（并发抢
@@ -51,6 +59,18 @@ def _ensure_engine() -> None:
             logger.warning("kaleido 常驻服务启动失败，回退默认导出",
                            error=str(e)[:200])
             _ENGINE_READY = True
+
+
+def _reset_engine() -> None:
+    """把常驻服务标记为未就绪，下次调用会重启 chromium。
+
+    为什么必须能复位：旧实现在 start_sync_server 抛异常时也把 _ENGINE_READY
+    置成 True，于是**永不重试** —— 一旦首次启动失败、或 chromium 子进程中途
+    死掉，之后每一张图都会走"逐次启停 chromium"的退化路径（60~380s/张），
+    表现就是图表功能整轮报废、重试也没用。
+    """
+    global _ENGINE_READY
+    _ENGINE_READY = False
 
 
 def _candidate_dirs() -> list[Path]:
@@ -120,7 +140,7 @@ def _export_png(fig: go.Figure, target: Path,
 def render(fig: go.Figure, prefix: str, title: str,
            width: int = WIDTH, height: int = HEIGHT,
            scale: int = SCALE) -> dict:
-    """导出图到磁盘，返回 OpenClaw/QQBot 推送所需元数据。
+    """**同步**导出（会阻塞当前线程）。异步上下文请用 `render_async()`。
 
     Returns:
         {
@@ -128,7 +148,7 @@ def render(fig: go.Figure, prefix: str, title: str,
           "path": 绝对路径（OpenClaw qqbot-media 白名单内）,
           "qqmedia": "<qqmedia>path</qqmedia>" 标签,
           "bytes": int, "width": int, "height": int,
-          "dir": 落落盘根目录（首个可写候选）,
+          "dir": 落盘根目录（首个可写候选）,
           "cleanup": 旧文件清理数,
         }
     """
@@ -137,8 +157,13 @@ def render(fig: go.Figure, prefix: str, title: str,
     target = out_dir / fname
 
     t0 = time.monotonic()
-    bytes_written = _export_png(fig, target, width=width, height=height,
-                                scale=scale)
+    try:
+        bytes_written = _export_png(fig, target, width=width, height=height,
+                                    scale=scale)
+    except Exception:
+        # 导出失败多半意味着 chromium 已经废了 —— 复位，下次重新起
+        _reset_engine()
+        raise
     cleanup = _cleanup(out_dir)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
 
@@ -153,3 +178,41 @@ def render(fig: go.Figure, prefix: str, title: str,
         "cleanup": cleanup,
         "elapsed_ms": elapsed_ms,
     }
+
+
+async def render_async(fig: go.Figure, prefix: str, title: str,
+                       width: int = WIDTH, height: int = HEIGHT,
+                       scale: int = SCALE,
+                       timeout: float = EXPORT_TIMEOUT_SECONDS) -> dict:
+    """异步导出：出图放到线程里跑 + 墙钟预算。
+
+    **为什么不能直接在事件循环里调 `render()`**：
+    `plotly.to_image()` 是同步阻塞的，还要跟一个外部 chromium 子进程通信
+    （冷启动首图 ~17s，常驻后 ~1.2s；常驻服务废掉时退化到 60~380s/张）。
+    直接在 async handler 里调用会把整个 MCP Server 的事件循环卡死 —— 期间
+    心跳、其他工具调用全部无响应，客户端侧就是"pa-mcp 服务断开 /
+    mcp transport closed"，等十几分钟也不恢复。
+
+    这里做两件事：
+      1. `run_in_executor` 把阻塞挪出事件循环，服务期间始终可响应；
+      2. `wait_for` 加预算，掐住退化路径，并复位引擎让下次能重启 chromium。
+
+    Raises:
+        RuntimeError: 超过预算未完成（已复位引擎，重试一次通常即可恢复）。
+    """
+    loop = asyncio.get_running_loop()
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(
+                None,
+                functools.partial(render, fig, prefix, title,
+                                  width, height, scale),
+            ),
+            timeout=timeout,
+        )
+    except (asyncio.TimeoutError, TimeoutError):
+        _reset_engine()
+        raise RuntimeError(
+            f"出图超过 {timeout:.0f}s 未完成（kaleido/chromium 常驻服务可能已失效），"
+            f"已放弃本次渲染并标记引擎待重启。请重试一次。"
+        )

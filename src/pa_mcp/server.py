@@ -2746,7 +2746,7 @@ async def chart_kline(symbol: str, days: int = 120,
         fig = chart_figs.kline_figure(df, symbol, name,
                                       ma_list=ma_list,
                                       with_prediction=pred)
-        out = chart_render.render(
+        out = await chart_render.render_async(
             fig, prefix=f"{symbol}_kline",
             title=f"{name or symbol} 日K线",
             width=width, height=height,
@@ -2784,7 +2784,7 @@ async def chart_fund_flow(symbol: str, days: int = 30,
         if src and src != "fund_flow_daily":
             fig.update_layout(
                 title=f"{name or symbol} 资金流（{len(df)}日 · {src}）")
-        out = chart_render.render(
+        out = await chart_render.render_async(
             fig, prefix=f"{symbol}_fundflow",
             title=f"{name or symbol} 资金流", width=width, height=height,
         )
@@ -2833,7 +2833,7 @@ async def chart_compare(symbols: str, days: int = 120,
                              error="全部标的均无数据", error_type="NOT_FOUND")
 
         fig = chart_figs.compare_figure(series, name_map, days=days)
-        out = chart_render.render(
+        out = await chart_render.render_async(
             fig, prefix="cmp",
             title="多股归一化对比",
             width=width, height=height,
@@ -2929,7 +2929,7 @@ async def chart_sector_rotation(top_n: int = 20,
             except Exception:
                 as_of_str = str(as_of)[:10]
         fig = chart_figs.sector_figure(df, top_n=top_n, as_of=as_of_str)
-        out = chart_render.render(
+        out = await chart_render.render_async(
             fig, prefix="sector", title="板块强度", width=width, height=height)
         out["as_of"] = as_of_str
         return _response(success=True, data=out)
@@ -2963,7 +2963,7 @@ async def chart_sentiment(days: int = 30,
                              error="无情绪数据",
                              error_type="NOT_FOUND")
         fig = chart_figs.sentiment_figure(df)
-        out = chart_render.render(
+        out = await chart_render.render_async(
             fig, prefix="sentiment", title="游资情绪周期",
             width=width, height=height)
         return _response(success=True, data=out)
@@ -3000,7 +3000,7 @@ async def chart_limit_up_ladder(days: int = 30,
             return _response(success=False, error="无连板梯队数据",
                              error_type="NOT_FOUND")
         fig = chart_figs.limit_up_ladder_figure(df)
-        out = chart_render.render(
+        out = await chart_render.render_async(
             fig, prefix="ladder", title="连板梯队",
             width=width, height=height)
         return _response(success=True, data=out)
@@ -3043,7 +3043,7 @@ async def chart_prediction_review(symbol: str = "",
                              error_type="NOT_FOUND")
         fig = chart_figs.prediction_review_figure(df)
         title = f"预测验证 · {symbol}" if symbol else "预测验证"
-        out = chart_render.render(
+        out = await chart_render.render_async(
             fig, prefix="pred_review", title=title, width=width, height=height)
         return _response(success=True, data={**out, "samples": int(len(df))})
     except Exception as e:
