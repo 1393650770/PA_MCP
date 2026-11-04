@@ -3938,6 +3938,13 @@ async def run_daily_update(
     try:
         from pa_mcp.data.pipeline_runner import read_status, start_update
 
+        # 显式让出 DuckDB 排他锁：本进程之前调用过工具就会握着连接，子进程
+        # 要等到我们空闲释放（默认 60s）才能开库。这里直接关掉，下次用到再开。
+        try:
+            await asyncio.to_thread(_store.close)
+        except Exception:  # noqa: BLE001 - 关不掉不影响后续
+            pass
+
         res = await asyncio.to_thread(start_update, force_full)
         budget = max(0, min(int(wait_seconds or 0), 300))
         if budget and (res.get("started") or res.get("already_running")):
