@@ -11,17 +11,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import time
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from enum import Enum
+from pathlib import Path
 from typing import Any, Optional
 
 import pandas as pd
 import structlog
 
 from pa_mcp.data.quality import DataValidator, ValidationReport
+from pa_mcp.data.store import WriteUnavailable
 
 logger = structlog.get_logger(__name__)
 
@@ -120,11 +123,14 @@ class DataUpdateScheduler:
         self._retry_count = retry_count
         self._router = data_router
 
-    async def run(self, force_full: bool = False) -> PipelineReport:
+    async def run(self, force_full: bool = False, on_phase=None) -> PipelineReport:
         """Run the complete daily update pipeline.
 
         Args:
             force_full: If True, do full refresh instead of incremental update.
+            on_phase: 可选回调 ``(phase_name, PhaseResult) -> None``。独立进程
+                运行时用它把逐阶段进度写进状态文件，供 MCP 工具轮询
+                （管线已经不再挂在 MCP 请求上，客户端超时不会再打断它）。
         """
         t0 = time.monotonic()
         report = PipelineReport()
@@ -150,6 +156,14 @@ class DataUpdateScheduler:
             ("11_indicators", self._update_indicators, True),
         ]
 
+        def _emit(name: str, result: PhaseResult) -> None:
+            if on_phase is None:
+                return
+            try:
+                on_phase(name, result)
+            except Exception as e:  # noqa: BLE001 - 进度回调绝不能拖垮管线
+                logger.debug("on_phase callback failed", phase=name, error=str(e))
+
         for phase_name, phase_func, is_implemented in phases:
             if not is_implemented:
                 report.phases.append(PhaseResult(
@@ -161,6 +175,7 @@ class DataUpdateScheduler:
             try:
                 phase_result = await self._run_with_retry(phase_name, phase_func, force_full)
                 report.phases.append(phase_result)
+                _emit(phase_name, phase_result)
                 if phase_result.is_blocking_failure:
                     logger.error(
                         "Pipeline required phase failed",
@@ -169,19 +184,23 @@ class DataUpdateScheduler:
                     )
             except CapabilityMissingError as e:
                 # 源链缺能力 → SKIPPED（不阻塞），日志明确提示
-                report.phases.append(PhaseResult(
+                result = PhaseResult(
                     phase_name=phase_name,
                     status=PhaseStatus.SKIPPED_NOT_REQUIRED,
                     error=str(e),
-                ))
+                )
+                report.phases.append(result)
+                _emit(phase_name, result)
                 logger.warning("Phase skipped: capability missing", phase=phase_name, error=str(e))
             except Exception as e:
                 is_blocking = phase_name in self.REQUIRED_PHASES
-                report.phases.append(PhaseResult(
+                result = PhaseResult(
                     phase_name=phase_name,
                     status=PhaseStatus.FAILED if is_blocking else PhaseStatus.SKIPPED_NOT_REQUIRED,
                     error=str(e),
-                ))
+                )
+                report.phases.append(result)
+                _emit(phase_name, result)
                 logger.error("Pipeline phase crashed", phase=phase_name, error=str(e))
 
         # Validation
@@ -520,7 +539,7 @@ class DataUpdateScheduler:
         # 于是 1096 只标的被逐个 no-op 一遍，phase 报 success/0 行，
         # 表现为「cron 状态 ok，数据却一天没动」。
         if not store.ensure_writable(self.WRITE_LOCK_WAIT_SECONDS):
-            raise RuntimeError(
+            raise WriteUnavailable(
                 f"DuckDB 写锁被其他进程占用超过 "
                 f"{self.WRITE_LOCK_WAIT_SECONDS:.0f}s，本次放弃（数据未更新，"
                 f"请关闭占用进程或错峰重试）"
@@ -573,6 +592,8 @@ class DataUpdateScheduler:
         failed: list[str] = []
         consecutive_failed = 0
         read_only_abort = False
+        lock_attempts = 0
+        lock_busy_since: Optional[float] = None
 
         if not pending:
             logger.info("Kline already up to date", target=target.isoformat())
@@ -618,11 +639,13 @@ class DataUpdateScheduler:
 
         async def _worker() -> None:
             nonlocal updated, empty, consecutive_failed, processed, read_only_abort
+            nonlocal lock_attempts, lock_busy_since
             while not abort.is_set():
                 try:
                     sym = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     return
+                requeued = False
                 try:
                     _, df, source_name = await _fetch_one(sym)
                     max_d = self._df_max_date(df)
@@ -645,6 +668,38 @@ class DataUpdateScheduler:
                     await asyncio.to_thread(
                         self._set_checkpoint, "kline_daily", sym, max_d or target)
                     consecutive_failed = 0
+                    lock_attempts = 0
+                    lock_busy_since = None
+                except WriteUnavailable as e:
+                    # 写锁被其他进程占着：**不是**数据源故障。把标的放回队列
+                    # 稍后重试，且不计入 consecutive_failed —— 否则连续 20 次
+                    # 锁冲突会被误判成"源宕机"，整段标的直接丢弃（历史事故）。
+                    # 熔断按**持续时间**判断，不按次数：4 个 worker 共享计数时，
+                    # 十几秒的正常错峰冲突就能把次数打满。
+                    lock_attempts += 1
+                    if lock_busy_since is None:
+                        lock_busy_since = time.monotonic()
+                    waited = time.monotonic() - lock_busy_since
+                    logger.warning(
+                        "Kline write lock busy, retry later",
+                        symbol=sym, attempt=lock_attempts,
+                        waited_seconds=round(waited, 1),
+                        err=str(e)[:120],
+                    )
+                    if (waited >= self.WRITE_LOCK_MAX_WAIT_SECONDS
+                            or lock_attempts >= self.MAX_WRITE_LOCK_FAILURES):
+                        logger.error(
+                            "Kline aborted: write lock unavailable",
+                            attempts=lock_attempts,
+                            waited_seconds=round(waited, 1),
+                            processed=processed,
+                        )
+                        read_only_abort = True
+                        abort.set()
+                    else:
+                        await asyncio.sleep(min(15.0, 1.0 * lock_attempts))
+                        queue.put_nowait(sym)
+                        requeued = True
                 except Exception as e:
                     failed.append(sym)
                     consecutive_failed += 1
@@ -667,7 +722,8 @@ class DataUpdateScheduler:
                         )
                         abort.set()
                 finally:
-                    processed += 1
+                    if not requeued:
+                        processed += 1
                     queue.task_done()
 
         worker_count = max(1, min(concurrency, len(pending)))
@@ -714,6 +770,7 @@ class DataUpdateScheduler:
             target=target.isoformat(), pending=len(pending), skipped=skipped,
             rows=updated, empty=empty, source_stats=source_stats,
             coverage_pct=coverage, failed=len(failed),
+            lock_attempts=lock_attempts,
         )
         # 派生列补算：源只给 OHLCV，pct_change/change/amplitude 一直是 NULL，
         # 导致涨停统计（情绪周期）恒为 0、涨跌幅相关因子全部失效。
@@ -722,6 +779,15 @@ class DataUpdateScheduler:
         except Exception as e:
             logger.warning("Kline derived recompute failed",
                            error=str(e)[:160])
+        if read_only_abort:
+            # 标的没写完就把锁丢了：必须让 phase 显式失败（而不是报 success /
+            # 部分行数），否则上层会以为"今天已经更新过"，再也不补 ——
+            # 这正是"K 线停在几天前、所有自查却正常"的成因之一。
+            raise WriteUnavailable(
+                f"日线阶段因写锁被占用中断：已写入 {updated} 行、"
+                f"仍有 {len(pending) - processed} 只未处理（目标日 "
+                f"{target.isoformat()}）。请在其他进程释放数据库后重跑。"
+            )
         return updated
 
     def recompute_kline_derived(self, recent_days: Optional[int] = None) -> int:
@@ -810,6 +876,12 @@ class DataUpdateScheduler:
 
     # 连续失败熔断阈值（源整体挂掉时避免全池空转拖死 pipeline）
     MAX_CONSECUTIVE_FAILURES = 20
+    # 写锁不可用的熔断阈值。写锁被占**不是**数据源故障：计入源熔断会把
+    # 一次临时锁冲突误判成"源宕机"，让整段标的被丢掉（历史事故）。
+    # 按「持续时间」判（4 个 worker 共享次数计数时，十几秒的正常错峰冲突
+    # 就能把次数打满），次数只作为兜底上界。
+    WRITE_LOCK_MAX_WAIT_SECONDS = 180.0
+    MAX_WRITE_LOCK_FAILURES = 60
 
     @staticmethod
     def _kline_concurrency() -> int:
@@ -1743,33 +1815,91 @@ async def _main() -> None:
     parser = argparse.ArgumentParser(description="PA_MCP 数据调度")
     parser.add_argument("--full", action="store_true",
                         help="全量重跑（重置断点续传）")
+    parser.add_argument("--status-file", default=None,
+                        help="把逐阶段进度写进该 JSON 文件（供 MCP 工具轮询）")
+    parser.add_argument("--lock-file", default=None,
+                        help="启动锁文件（进程退出时删除，防止重复拉起）")
     args = parser.parse_args()
 
     from pa_mcp.config import get_settings
+    from pa_mcp.data.pipeline_runner import write_status
     from pa_mcp.data.source_factory import build_router
     from pa_mcp.data.sources.akshare_adapter import AKShareAdapter
     from pa_mcp.data.sources.sina_adapter import SinaAdapter
     from pa_mcp.data.store import DuckDBStore
 
-    store = DuckDBStore()
-    store.connect()
-    settings = get_settings()
+    status_file = Path(args.status_file) if args.status_file else None
+    status: dict[str, Any] = {
+        "status": "running",
+        "pid": os.getpid(),
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "force_full": bool(args.full),
+        "current_phase": "starting",
+        "phases": {},
+        "blocking_failures": [],
+        "log_path": None,
+    }
+    t_start = time.monotonic()
 
-    # 多源容灾路由（配置驱动；eastmoney 1.2s 防封、ths 0.4s 限流）
-    router = build_router(
-        settings,
-        min_source_interval={"eastmoney": 1.2, "ths": 0.4},
-        existing={"akshare": AKShareAdapter(), "sina": SinaAdapter()},
-    )
+    def _flush() -> None:
+        if status_file is None:
+            return
+        status["elapsed_seconds"] = round(time.monotonic() - t_start, 1)
+        write_status(status, status_file)
 
-    scheduler = DataUpdateScheduler(store, data_router=router)
+    def _on_phase(name: str, result) -> None:
+        status["current_phase"] = name
+        status["phases"][name] = {
+            "status": result.status.value if hasattr(result.status, "value")
+            else str(result.status),
+            "rows": result.rows_updated,
+            "elapsed_seconds": round(result.elapsed_seconds, 1),
+            "error": result.error,
+        }
+        _flush()
 
-    if args.full:
-        n = scheduler.reset_checkpoint("kline_daily")
-        print(f"已重置断点（{n} 条）— 全量重跑")
+    def _release_lock() -> None:
+        if args.lock_file:
+            try:
+                os.remove(args.lock_file)
+            except Exception:  # noqa: BLE001
+                pass
 
-    report = await scheduler.run(force_full=args.full)
-    store.close()
+    _flush()
+    try:
+        store = DuckDBStore()
+        store.connect()
+        settings = get_settings()
+
+        # 多源容灾路由（配置驱动；eastmoney 1.2s 防封、ths 0.4s 限流）
+        router = build_router(
+            settings,
+            min_source_interval={"eastmoney": 1.2, "ths": 0.4},
+            existing={"akshare": AKShareAdapter(), "sina": SinaAdapter()},
+        )
+
+        scheduler = DataUpdateScheduler(store, data_router=router)
+
+        if args.full:
+            n = scheduler.reset_checkpoint("kline_daily")
+            print(f"已重置断点（{n} 条）— 全量重跑")
+
+        report = await scheduler.run(force_full=args.full, on_phase=_on_phase)
+        store.close()
+    except BaseException as e:  # noqa: BLE001 - 含 CancelledError/SystemExit
+        status["status"] = "failed"
+        status["error"] = f"{type(e).__name__}: {e}"[:500]
+        status["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        _flush()
+        _release_lock()
+        raise
+
+    status["status"] = "ok" if not report.blocking_failures else "failed"
+    status["current_phase"] = None
+    status["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    status["blocking_failures"] = report.blocking_failures
+    _flush()
+    _release_lock()
 
     # Print source health for observability
     print("数据源健康:")

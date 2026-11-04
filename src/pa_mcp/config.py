@@ -54,6 +54,10 @@ class DatabaseSettings(BaseModel):
     shadow_table_swap: bool = True
     # 文件被其他进程占用时的排队等待上限（秒）；0 = 不等待，立即失败
     connect_timeout_seconds: float = 30.0
+    # 空闲多久后主动释放 DuckDB 连接（秒）；0 = 永不释放。
+    # DuckDB 单文件排他锁：MCP Server 每个会话一个进程，进程长期握着连接时
+    # 数据调度器就连读都读不了。空闲释放把锁让出去，下一个操作自动重开。
+    idle_release_seconds: float = Field(default=60.0, ge=0.0, le=3600.0)
 
 
 class SchedulerSettings(BaseModel):

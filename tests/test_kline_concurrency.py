@@ -165,6 +165,98 @@ async def test_concurrency_from_settings():
         get_settings().scheduler.kline_fetch_concurrency
 
 
+# ---- 写锁冲突 vs 数据源故障 ----
+#
+# 背景（2026-11-04）：DuckDB 写锁被其他进程占着时，insert_df 抛
+# 「只读降级」。旧实现把它计入 consecutive_failed，20 次后触发
+# "Kline source down, aborting phase" —— 一次临时锁冲突被误判成源宕机，
+# 剩下的标的整段被丢掉（当天 K 线只写进去几十只，之后几天一只都不写）。
+
+
+@pytest.mark.asyncio
+async def test_write_lock_failure_is_retried_not_counted_as_source_down(monkeypatch):
+    """前几次写锁冲突必须重试成功，且不触发源熔断。"""
+    from pa_mcp.data.store import WriteUnavailable
+
+    store = _make_store_with_pending(SYMS)
+    src = _FakeKlineSource(delay=0.01)
+    router = DataSourceRouter([("fake", src)])
+    sch = DataUpdateScheduler(store, data_router=router)
+    monkeypatch.setattr(sch, "_kline_concurrency", staticmethod(lambda: 2))
+
+    real_insert = store.insert_df
+    remaining = {"n": 2}
+
+    def flaky_insert(*args, **kwargs):
+        if remaining["n"] > 0:
+            remaining["n"] -= 1
+            raise WriteUnavailable("只读降级：写锁被占（测试）")
+        return real_insert(*args, **kwargs)
+
+    monkeypatch.setattr(store, "insert_df", flaky_insert)
+
+    updated = await sch._update_daily_kline(force_full=False)
+
+    assert updated > 0, "写锁短暂冲突后应继续写入"
+    n = store.query_df(
+        "SELECT COUNT(DISTINCT symbol) c FROM kline_daily "
+        "WHERE date >= DATE '2026-09-11'", [])["c"][0]
+    assert n == len(SYMS), "所有标的最终都要入库（不能因锁冲突被丢弃）"
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_write_lock_exhaustion_fails_phase_explicitly(monkeypatch):
+    """锁一直拿不到：必须显式失败（WriteUnavailable），而不是报 success/0 行。"""
+    from pa_mcp.data.store import WriteUnavailable
+
+    store = _make_store_with_pending(SYMS)
+    src = _FakeKlineSource(delay=0.01)
+    router = DataSourceRouter([("fake", src)])
+    sch = DataUpdateScheduler(store, data_router=router)
+    monkeypatch.setattr(sch, "_kline_concurrency", staticmethod(lambda: 1))
+    monkeypatch.setattr(sch, "MAX_WRITE_LOCK_FAILURES", 1)
+
+    def always_locked(*args, **kwargs):
+        raise WriteUnavailable("只读降级：写锁被占（测试）")
+
+    monkeypatch.setattr(store, "insert_df", always_locked)
+
+    with pytest.raises(WriteUnavailable):
+        await sch._update_daily_kline(force_full=False)
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_write_does_not_advance_checkpoint(monkeypatch):
+    """写库失败绝不能写 checkpoint —— 否则次日被判"已更新"永久跳过。"""
+    from pa_mcp.data.store import WriteUnavailable
+
+    store = _make_store_with_pending(SYMS[:3])
+    src = _FakeKlineSource(delay=0.01)
+    router = DataSourceRouter([("fake", src)])
+    sch = DataUpdateScheduler(store, data_router=router)
+    monkeypatch.setattr(sch, "_kline_concurrency", staticmethod(lambda: 1))
+    monkeypatch.setattr(sch, "MAX_WRITE_LOCK_FAILURES", 1)
+
+    def always_locked(*args, **kwargs):
+        raise WriteUnavailable("只读降级：写锁被占（测试）")
+
+    monkeypatch.setattr(store, "insert_df", always_locked)
+    with pytest.raises(WriteUnavailable):
+        await sch._update_daily_kline(force_full=False)
+
+    try:
+        n = store.query_df(
+            "SELECT COUNT(*) c FROM ingestion_checkpoint WHERE job='kline_daily'"
+        )["c"][0]
+    except Exception:
+        n = 0
+    assert n == 0, "写失败时不得写 checkpoint"
+    store.close()
+
+
+
 def test_config_bounds_concurrency():
     s = get_settings().scheduler
     assert 1 <= s.kline_fetch_concurrency <= 12

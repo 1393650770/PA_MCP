@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, Literal, Optional
@@ -3917,43 +3918,95 @@ async def export_research_data(what: Literal["selection", "prediction",
 
 
 @mcp.tool(annotations={"readOnlyHint": False})
-async def run_daily_update(force_full: bool = False) -> dict[str, Any]:
-    """每日数据自动更新：调度器 8-phase 全链路（日历/股票池/日线/
-    分钟线/财务/资金流/龙虎榜/指标）。
+async def run_daily_update(
+    force_full: bool = False,
+    wait_seconds: int = 0,
+) -> dict[str, Any]:
+    """每日数据自动更新：在**独立进程**里跑 11 阶段全链路。
 
-    收盘后运行保证研究数据当日新鲜。
-    增量（默认）：维护库内已有标的（种子池+扫描落库，含 ETF），
-    约 1-8 分钟（视库内标的数）；force_full=True 全市场 ~5500 只
-    需 30+ 分钟——请用 CLI（python -m pa_mcp.data.scheduler --full），
-    不要在 MCP 工具里全量（客户端必然超时）。
+    重要（2026-11-04 事故）：以前这里是 `await scheduler.run()`，管线挂在
+    MCP 请求上。客户端一超时（openclaw 常见 60~300s），请求任务被取消，
+    日线阶段跑到一半就死 —— 表现为"当天只写了几十只 K 线，之后几天一只
+    都不写"，而 cron 状态还是 ok。现在改成拉起脱离会话的子进程，本工具
+    **立刻返回**，进度用 data_update_status() 轮询。
 
     Args:
-        force_full: True = 强制全量（仅建议 CLI 使用）
+        force_full: True = 全量（重置断点，全市场 ~5500 只，30+ 分钟）
+        wait_seconds: 最多同步等待多少秒（默认 0 = 立刻返回；上限 300）。
+            仅用于需要"跑完再总结"的脚本，正常请用轮询。
     """
     try:
-        from pa_mcp.data.scheduler import DataUpdateScheduler
-        # 双保险：router 未构建成功（如初始化异常）时回退到 AKShare 直连
-        scheduler = DataUpdateScheduler(
-            store=_store, data_router=_router, akshare_adapter=_akshare)
-        report = await scheduler.run(force_full=force_full)
-        phases = {}
-        for p in report.phases:
-            phases[p.phase_name] = {
-                "status": p.status.value if hasattr(p.status, "value")
-                else str(p.status),
-                "rows": p.rows_updated,
-                "elapsed_seconds": round(p.elapsed_seconds, 1),
-                "error": p.error,
-            }
-        return _response(data={
-            "success": report.all_success,
-            "duration_seconds": round(report.total_elapsed, 1),
-            "blocking_failures": report.blocking_failures,
-            "phases": phases,
-            "note": "调度完成；可调 data_quality_report() 验证数据完整性",
-        })
+        from pa_mcp.data.pipeline_runner import read_status, start_update
+
+        res = await asyncio.to_thread(start_update, force_full)
+        budget = max(0, min(int(wait_seconds or 0), 300))
+        if budget and (res.get("started") or res.get("already_running")):
+            deadline = time.monotonic() + budget
+            while time.monotonic() < deadline:
+                await asyncio.sleep(2.0)
+                st = read_status()
+                if st.get("status") != "running":
+                    return _response(data={
+                        "success": st.get("status") == "ok",
+                        "finished": True,
+                        "status": st.get("status"),
+                        "elapsed_seconds": st.get("elapsed_seconds"),
+                        "phases": st.get("phases"),
+                        "blocking_failures": st.get("blocking_failures"),
+                        "log_path": res.get("log_path"),
+                    })
+            st = read_status()
+            return _response(data={
+                "success": False, "finished": False,
+                "still_running": True, **res,
+                "current_phase": st.get("current_phase"),
+                "phases": st.get("phases"),
+            })
+        return _response(data=res)
     except Exception as e:
         logger.error("run_daily_update failed", error=str(e))
+        return _response(success=False, error=str(e), error_type="INTERNAL_ERROR")
+
+
+@mcp.tool(annotations={"readOnlyHint": True})
+async def data_update_status() -> dict[str, Any]:
+    """查询数据更新进度（配合 run_daily_update 的独立进程模式）。
+
+    返回每个阶段的 status / rows / elapsed_seconds，以及当前阶段。
+    这是判断"更新到底跑完了没有"的唯一可信来源 —— 不要再靠"调用超时说明
+    后台还在跑"来推断。
+    """
+    try:
+        from pa_mcp.data.pipeline_runner import is_running, read_status
+        st = await asyncio.to_thread(read_status)
+        if not st:
+            return _response(data={
+                "status": "idle",
+                "running": False,
+                "hint": "没有更新记录。需要时调用 run_daily_update() 发起。",
+            })
+        running = await asyncio.to_thread(is_running, st)
+        phases = st.get("phases") or {}
+        done = [k for k, v in phases.items()
+                if str(v.get("status")) in ("success", "skipped_not_required")]
+        return _response(data={
+            "status": st.get("status"),
+            "running": running,
+            "pid": st.get("pid"),
+            "current_phase": st.get("current_phase"),
+            "started_at": st.get("started_at"),
+            "finished_at": st.get("finished_at"),
+            "elapsed_seconds": st.get("elapsed_seconds"),
+            "phases": phases,
+            "phases_done": len(done),
+            "phases_total": 11,
+            "blocking_failures": st.get("blocking_failures") or [],
+            "log_path": st.get("log_path"),
+            "hint": ("更新仍在运行，稍后再查。" if running else
+                     "更新已结束；紧接着调 data_freshness_check() 确认 K 线到当日。"),
+        })
+    except Exception as e:
+        logger.error("data_update_status failed", error=str(e))
         return _response(success=False, error=str(e), error_type="INTERNAL_ERROR")
 
 

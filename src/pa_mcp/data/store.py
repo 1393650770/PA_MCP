@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Optional
 
@@ -20,6 +21,118 @@ logger = structlog.get_logger(__name__)
 
 # DuckDB 排他锁重试间隔（秒）
 _RETRY_INTERVAL_SECONDS = 2.0
+
+# 空闲多久后主动关闭连接（秒）。DuckDB 是单文件**排他锁**：MCP Server 每个
+# 会话一个进程，进程只要握着连接，别的进程（尤其是数据调度器）就连读都读
+# 不了。空闲会话没有必要占着这把锁 —— 关掉之后下一个操作会自动重开。
+_IDLE_RELEASE_DEFAULT_SECONDS = 60.0
+
+# 进程内所有 store 实例共用一个清理线程。
+# UI（gradio）与若干 research 模块每次调用都会新建 DuckDBStore，且从不 close；
+# 若每个实例起一个守护线程，跑一天就是成百上千个线程。这里用弱引用集合 +
+# 单一线程统一处理，实例被回收后自动从集合里消失。
+_IDLE_STORES: "weakref.WeakSet[DuckDBStore]" = weakref.WeakSet()
+_JANITOR_LOCK = threading.Lock()
+_JANITOR_STARTED = False
+
+
+def _register_for_idle_release(store: "DuckDBStore") -> None:
+    global _JANITOR_STARTED
+    _IDLE_STORES.add(store)
+    if _JANITOR_STARTED:
+        return
+    with _JANITOR_LOCK:
+        if _JANITOR_STARTED:
+            return
+        _JANITOR_STARTED = True
+    threading.Thread(target=_idle_janitor_loop,
+                     name="duckdb-idle-janitor", daemon=True).start()
+
+
+def _idle_janitor_loop() -> None:  # pragma: no cover - 依赖时间
+    while True:
+        time.sleep(5.0)
+        for st in list(_IDLE_STORES):
+            try:
+                st.release_if_idle()
+            except Exception as e:  # noqa: BLE001 - 后台线程不能死
+                logger.debug("idle release skipped", error=str(e)[:120])
+
+
+def _update_in_progress_hint() -> str:
+    """打不开库时补一句「是不是正在跑数据更新」。
+
+    只说"被其他进程占用"没有可操作性：用户不知道是卡死了还是在正常更新、
+    还要等多久。这里读一下更新状态文件（纯文件 IO，不碰数据库）。
+    """
+    try:
+        from pa_mcp.data.pipeline_runner import is_running, read_status
+        st = read_status()
+        if not is_running(st):
+            return ""
+        phase = st.get("current_phase") or "初始化"
+        elapsed = st.get("elapsed_seconds")
+        mins = f"{float(elapsed) / 60:.0f} 分钟" if elapsed else "若干分钟"
+        return (f"\n诊断: 数据更新管线正在运行（阶段 {phase}，已运行 {mins}，"
+                f"pid={st.get('pid')}）—— 它需要独占数据库，跑完（约 10~20 分钟）"
+                f"即可正常读写。用 data_update_status() 查进度。")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+class WriteUnavailable(RuntimeError):
+    """拿不到 DuckDB 写锁（其他进程正持有该文件），本次写操作**未执行**。
+
+    与「数据源故障」严格区分：这是可重试的临时状态，调度器不能把它算作
+    连续失败（否则 20 次后误判"源宕机"整段中止，把没拉到的 K 线一起丢掉）。
+    """
+
+
+class QueryResult:
+    """已物化的查询结果。
+
+    历史实现里 ``execute()`` 直接把 duckdb 连接对象返回给调用方，调用方在
+    **锁外**才调用 ``.fetchone()`` / ``.df()``。DuckDB 连接非线程安全，且同一个
+    连接上的结果是复用的：A 线程拿到结果后、取数之前，B 线程在同一连接上执行
+    新查询，A 就会读到 B 的结果（表现为"查 A 股票返回 B 股票的数据"）。
+    这里在持锁期间就把结果物化，锁外只能读副本。
+    """
+
+    __slots__ = ("_df",)
+
+    def __init__(self, df: Optional[pd.DataFrame] = None) -> None:
+        self._df = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+
+    # ---- 兼容 duckdb 关系/连接的常用取值方式 ----
+    @property
+    def columns(self) -> list[str]:
+        return list(self._df.columns)
+
+    @property
+    def rowcount(self) -> int:
+        return int(len(self._df))
+
+    def fetchone(self):
+        if self._df.empty:
+            return None
+        return tuple(self._df.iloc[0].tolist())
+
+    def fetchall(self) -> list[tuple]:
+        return [tuple(r) for r in self._df.itertuples(index=False, name=None)]
+
+    def df(self) -> pd.DataFrame:
+        return self._df
+
+    fetchdf = df
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+    def __len__(self) -> int:
+        return int(len(self._df))
+
+    def __repr__(self) -> str:  # pragma: no cover - 调试用
+        return f"<QueryResult rows={len(self._df)} cols={self.columns}>"
 
 
 # ---- SQL DDL Statements ----
@@ -389,6 +502,14 @@ class DuckDBStore:
         # 同一实例时，C 层竞态会 segfault 直接杀死进程（表现为客户端
         # "Connection closed"）。进程内锁串行化所有访问（毫秒级开销）。
         self._lock = threading.RLock()
+        # 空闲释放：见 _IDLE_RELEASE_DEFAULT_SECONDS 的说明
+        try:
+            from pa_mcp.config import get_settings
+            self._idle_release_seconds = float(
+                get_settings().database.idle_release_seconds)
+        except Exception:  # pragma: no cover - 配置不可用时用默认值
+            self._idle_release_seconds = _IDLE_RELEASE_DEFAULT_SECONDS
+        self._last_used = time.monotonic()
 
     def connect(self, timeout: Optional[float] = None) -> duckdb.DuckDBPyConnection:
         """Get or create a database connection (线程安全).
@@ -441,6 +562,9 @@ class DuckDBStore:
                         continue
 
                     self.read_only = read_only
+                    self._last_used = time.monotonic()
+                    if self._idle_release_seconds > 0:
+                        _register_for_idle_release(self)
                     if read_only:
                         logger.warning(
                             "DuckDB connected in READ-ONLY mode (writes disabled)",
@@ -468,6 +592,7 @@ class DuckDBStore:
                 f"（UI / MCP Server / 数据调度器会互锁）。\n"
                 f"解决: 1) 稍后重试；2) 关闭占用进程（UI、调度器或其他 "
                 f"MCP Server）；3) 把并发任务错峰调度。"
+                + _update_in_progress_hint()
             )
 
     def _open_modes(self) -> list[bool]:
@@ -492,6 +617,9 @@ class DuckDBStore:
             "Could not set lock",
             "lock on file",
             "IO Error: Cannot open file",
+            # 同进程内另一个 store 实例用不同模式开着同一个库（例如 UI 里既有
+            # 只读实例又有读写实例）。对方的空闲释放会解掉，等一等即可。
+            "different configuration",
         )
         return any(m in msg for m in markers)
 
@@ -556,12 +684,13 @@ class DuckDBStore:
         with self._lock:
             self.connect()
             if self.read_only:
-                raise RuntimeError(
+                raise WriteUnavailable(
                     f"无法执行写操作（{action}）：当前为只读降级模式，"
                     f"数据库文件被其他进程占用超过 {wait_seconds:.0f}s: {self.db_path}\n"
                     f"原因: DuckDB 单文件排他锁，同一时间只允许一个写进程。\n"
                     f"解决: 关闭占用进程（UI / 调度器 / 其他 MCP Server）后重试；"
-                    f"占用通常是几十秒级的任务，稍等重试即可。")
+                    f"占用通常是几十秒级的任务，稍等重试即可。"
+                    + _update_in_progress_hint())
 
     def close(self) -> None:
         """Close the database connection (线程安全)."""
@@ -571,15 +700,61 @@ class DuckDBStore:
                 self._conn = None
                 logger.info("DuckDB connection closed")
 
+    # ---- 空闲释放（并发关键）----
+
+    def _touch(self) -> None:
+        """标记刚刚使用过（调用方需已持有 self._lock）。"""
+        self._last_used = time.monotonic()
+        if self._idle_release_seconds > 0:
+            _register_for_idle_release(self)
+
+    def release_if_idle(self) -> bool:
+        """空闲超过阈值就关闭连接，把 DuckDB 排他锁让给别的进程。
+
+        MCP Server / UI 进程会长期存活，若一直握着连接，数据调度器（另一个
+        进程）永远拿不到写锁 —— 这正是"K 线时常更新不了"的直接成因之一。
+        关闭是安全的：下一个操作会自动 connect() 重开。
+        """
+        idle = self._idle_release_seconds
+        if idle <= 0:
+            return False
+        with self._lock:
+            if self._conn is None:
+                return False
+            if time.monotonic() - self._last_used < idle:
+                return False
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._conn = None
+            logger.debug("DuckDB connection released (idle)",
+                         path=self.db_path, idle_seconds=round(idle, 1))
+            return True
+
     def _init_tables(self) -> None:
-        """Create all required tables if they don't exist.
+        """Create missing tables (idempotent, but cheap on the warm path).
 
         已存在的库（CREATE TABLE IF NOT EXISTS 不会改结构）走一遍轻量迁移，
-        补齐后加的列（ALTER TABLE ... ADD COLUMN IF NOT EXISTS）。DuckDB 支持
-        IF NOT EXISTS，重复执行安全。
+        补齐后加的列（ALTER TABLE ... ADD COLUMN IF NOT EXISTS）。
+
+        注意：**不要**每次连接都把 19 条 DDL 全跑一遍 —— 连接会因为"等锁 /
+        空闲释放"反复重建，每次都重新进 catalog 写路径既慢又增加与其它进程
+        的争抢；先查一次 information_schema，只建缺的表。
         """
         conn = self.connect()
+        try:
+            have = {
+                r[0] for r in conn.execute(
+                    "SELECT table_name FROM information_schema.tables"
+                ).fetchall()
+            }
+        except Exception:  # pragma: no cover - 极端情况退回全量 DDL
+            have = set()
+
         for table_name, ddl in TABLE_DEFINITIONS.items():
+            if table_name in have:
+                continue
             try:
                 conn.execute(ddl)
                 logger.debug("Table initialized", table=table_name)
@@ -625,16 +800,28 @@ class DuckDBStore:
 
     # ---- CRUD Operations ----
 
-    def execute(self, sql: str, params: Optional[list] = None) -> duckdb.DuckDBPyRelation:
-        """Execute a SQL query (线程安全)."""
+    def execute(self, sql: str, params: Optional[list] = None) -> QueryResult:
+        """Execute a SQL statement and return an **already materialized** result.
+
+        返回值故意不是 duckdb 连接：连接非线程安全，锁外取数会和别的线程
+        串台（详见 QueryResult 的说明）。需要 DataFrame 时用 `.df()`。
+        """
         with self._lock:
+            self._touch()
             conn = self.connect()
-            if params:
-                return conn.execute(sql, params)
-            return conn.execute(sql)
+            rel = conn.execute(sql, params) if params else conn.execute(sql)
+            try:
+                df = rel.df()
+            except Exception:  # noqa: BLE001 - DDL/无结果集语句
+                df = pd.DataFrame()
+            return QueryResult(df)
 
     def query_df(self, sql: str, params: Optional[list] = None) -> pd.DataFrame:
-        """Execute SQL and return results as DataFrame (线程安全)."""
+        """Execute SQL and return results as DataFrame (线程安全).
+
+        整个取数过程都在锁内完成 —— 旧实现在锁外调用 `.df()`，并发时可能拿到
+        另一个线程的结果。
+        """
         return self.execute(sql, params).df()
 
     def _get_table_columns(self, table_name: str) -> list[str]:
@@ -707,6 +894,7 @@ class DuckDBStore:
             mode: 'append' (default) or 'replace'
         """
         with self._lock:
+            self._touch()
             self.connect()
 
             if df.empty:
@@ -753,6 +941,7 @@ class DuckDBStore:
         then renames for zero-downtime swap.
         """
         with self._lock:
+            self._touch()
             self.connect()
             self._ensure_writable(f"swap_table → {table_name}")
             conn = self.connect()  # 恢复可能重开连接，恢复后再取
@@ -806,29 +995,32 @@ class DuckDBStore:
             logger.info("Table swapped atomically", table=table_name, rows=len(df_aligned))
 
     def table_exists(self, table_name: str) -> bool:
-        """Check if a table exists."""
+        """Check if a table exists (线程安全)."""
         with self._lock:
+            self._touch()
             conn = self.connect()
-        result = conn.execute(
-            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
-            [table_name],
-        ).fetchone()
-        return result[0] > 0 if result else False
+            result = conn.execute(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
+                [table_name],
+            ).fetchone()
+            return bool(result and result[0] > 0)
 
     def row_count(self, table_name: str) -> int:
-        """Get approximate row count for a table."""
+        """Get approximate row count for a table (线程安全)."""
         with self._lock:
+            self._touch()
             conn = self.connect()
-        result = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()
-        return result[0] if result else 0
+            result = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()
+            return int(result[0]) if result else 0
 
     def get_latest_date(self, table_name: str, date_col: str = "date") -> Optional[str]:
-        """Get the latest date in a table."""
+        """Get the latest date in a table (线程安全)."""
         with self._lock:
+            self._touch()
             conn = self.connect()
-        if not self.table_exists(table_name):
-            return None
-        result = conn.execute(
-            f"SELECT MAX({date_col}) FROM {table_name}",
-        ).fetchone()
-        return result[0] if result and result[0] else None
+            if not self.table_exists(table_name):
+                return None
+            result = conn.execute(
+                f"SELECT MAX({date_col}) FROM {table_name}",
+            ).fetchone()
+            return result[0] if result and result[0] else None
