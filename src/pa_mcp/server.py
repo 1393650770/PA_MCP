@@ -449,6 +449,134 @@ async def get_realtime_quote(
 
 
 @mcp.tool(annotations={"readOnlyHint": True})
+async def realtime_quotes(symbols: str) -> dict[str, Any]:
+    """批量实时行情：A 股 / 美股 / 港股 / 指数 / ETF（免费多源）。
+
+    一次最多 50 只，逗号分隔。代码写法：
+      A 股：600519 / sh600519 / 600519.SH（裸 000001 = 平安银行）
+      北交所：920002 / bj920002
+      港股：hk00700 / 00700.HK
+      美股：AAPL / usAAPL / AAPL.US（自动探测 NASDAQ/NYSE/AMEX）
+      美股指数：DJIA / NDX / SPX
+    数据源：东财（主）→ 腾讯（备）→ 新浪（兜底），逐级补齐缺失标的。
+
+    注意：这是网页前端接口，无 SLA；A 股约 1~2 秒延迟，美股为交易所延时
+    快照，不适合作为撮合/下单依据。
+    """
+    try:
+        from pa_mcp.data.sources.realtime_adapter import (
+            MAX_SYMBOLS, RealtimeQuoteAdapter, market_session)
+
+        codes = [s.strip() for s in (symbols or "").replace("，", ",").split(",")
+                 if s.strip()]
+        if not codes:
+            return _response(success=False, error="symbols 不能为空",
+                             error_type="INVALID_PARAM")
+        if len(codes) > MAX_SYMBOLS:
+            return _response(
+                success=False,
+                error=f"一次最多 {MAX_SYMBOLS} 只（收到 {len(codes)} 只），请分批",
+                error_type="INVALID_PARAM")
+
+        res = await RealtimeQuoteAdapter().get_quotes(codes)
+        return _response(data={
+            **res,
+            "count": len(res["quotes"]),
+            "session": {m: market_session(m) for m in ("cn", "us", "hk")},
+            "note": ("免费网页接口（东财/腾讯/新浪），无 SLA；"
+                     "A 股约 1~2 秒，美股为延时快照，不可作为下单依据。"),
+        })
+    except Exception as e:
+        logger.error("realtime_quotes failed", error=str(e))
+        return _response(success=False, error=str(e),
+                         error_type="INTERNAL_ERROR")
+
+
+@mcp.tool(annotations={"readOnlyHint": False})
+async def realtime_monitor(
+    action: Literal["check", "add", "remove", "list", "clear"] = "check",
+    symbols: str = "",
+    pct_threshold: float = 3.0,
+    price_above: float = 0.0,
+    price_below: float = 0.0,
+    cooldown_minutes: int = 30,
+) -> dict[str, Any]:
+    """实时监控：维护监控列表并检查触发条件（供 openclaw 定时轮询）。
+
+    action:
+      add    加入/更新标的（symbols 必填；阈值对这批标的统一生效）
+      remove 移除标的（symbols 必填）
+      list   查看当前监控列表与规则
+      check  拉一次行情并返回本次触发项（冷却期内不重复）
+      clear  清空
+
+    触发条件（任一满足）：
+      · |涨跌幅| >= pct_threshold（默认 3%）
+      · 价格 >= price_above（>0 时生效）
+      · 价格 <= price_below（>0 时生效）
+
+    规则存在 data/realtime_watch.json，不写 DuckDB（避免和管线抢写锁）。
+    `check` 适合放在 openclaw cron：每 3~5 分钟跑一次，has_alert=true 时才推送。
+    """
+    try:
+        from pa_mcp.data import realtime_monitor as mon
+        from pa_mcp.data.sources.realtime_adapter import (
+            RealtimeQuoteAdapter, normalize_symbol)
+
+        action = str(action or "check").lower()
+        raw_list = [s.strip() for s in (symbols or "").replace("，", ",").split(",")
+                    if s.strip()]
+
+        if action == "list":
+            return _response(data=mon.list_items())
+
+        if action == "clear":
+            return _response(data=mon.clear())
+
+        if action in ("add", "remove"):
+            if not raw_list:
+                return _response(success=False,
+                                 error=f"{action} 需要 symbols",
+                                 error_type="INVALID_PARAM")
+            refs, invalid = [], []
+            for raw in raw_list:
+                ref = normalize_symbol(raw)
+                (refs if ref else invalid).append(ref or raw)
+            if action == "add":
+                if not refs:
+                    return _response(success=False,
+                                     error=f"无法识别代码: {invalid}",
+                                     error_type="INVALID_PARAM")
+                result = mon.add(refs,
+                                 pct_threshold=pct_threshold,
+                                 price_above=price_above,
+                                 price_below=price_below,
+                                 cooldown_minutes=cooldown_minutes)
+            else:
+                result = mon.remove(refs)
+            result["invalid"] = invalid
+            return _response(data=result)
+
+        # ---- check ----
+        items = (mon.load().get("items") or {})
+        if not items:
+            return _response(data={
+                "checked": 0, "triggered": [], "has_alert": False,
+                "note": "监控列表为空，先用 realtime_monitor(action='add', symbols='600519,AAPL')",
+            })
+        # 用加入时保存的原始写法还原：裸 000001 与 sh000001 是不同标的
+        queries = [str(it.get("raw") or it.get("symbol")) for it in items.values()]
+        res = await RealtimeQuoteAdapter().get_quotes(queries)
+        result = mon.check(res["quotes"], missing=res["missing"])
+        result["source"] = res["source"]
+        return _response(data=result)
+    except Exception as e:
+        logger.error("realtime_monitor failed", error=str(e))
+        return _response(success=False, error=str(e),
+                         error_type="INTERNAL_ERROR")
+
+
+@mcp.tool(annotations={"readOnlyHint": True})
 async def analyze_stock(symbol: str, days: int = 120) -> dict[str, Any]:
     """个股综合分析（数据看板对等）：K线+实时估值+资金流+策略信号+缠论。
 
