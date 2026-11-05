@@ -3938,8 +3938,9 @@ async def run_daily_update(
     try:
         from pa_mcp.data.pipeline_runner import read_status, start_update
 
-        # 显式让出 DuckDB 排他锁：本进程之前调用过工具就会握着连接，子进程
-        # 要等到我们空闲释放（默认 60s）才能开库。这里直接关掉，下次用到再开。
+        # 直连模式下本进程之前调用过工具就会握着 DuckDB 排他锁，子进程要等
+        # 我们空闲释放（默认 60s）才能开库 —— 这里直接关掉，下次用到再开。
+        # gateway 模式下 close() 是 no-op（连接属于共享网关），天然无需让锁。
         try:
             await asyncio.to_thread(_store.close)
         except Exception:  # noqa: BLE001 - 关不掉不影响后续

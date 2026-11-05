@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import os
 import tempfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -49,6 +49,16 @@ def _store_with_calendar(max_d: date | None) -> DuckDBStore:
 
 def _target(store: DuckDBStore) -> date:
     return DataUpdateScheduler(store)._target_trade_date()
+
+
+def _anchor() -> date:
+    """实现的口径：15:00 后才把今天算作「已收盘」，凌晨算上一交易日。
+
+    测试断言必须用同一个 anchor，别直接 date.today() —— 否则跨过午夜
+    再跑就会莫名其妙变红（实测 2026-11-05 00:48 两个用例因此失败）。
+    """
+    today = datetime.now().date()
+    return today if datetime.now().hour >= 15 else today - timedelta(days=1)
 
 
 # ---- 代码内日历 ----
@@ -85,8 +95,8 @@ def test_target_not_frozen_when_calendar_stale():
         t = _target(store)
         assert t > frozen, (
             f"目标日被冻结的日历带偏了：{t}（表内最新 {frozen}）")
-        # 且不落后于"最近一个交易日"
-        assert t >= get_calendar().latest_trading_day(date.today()) - timedelta(days=0)
+        # 且不落后于"最近一个已收盘交易日"（凌晨不算今天）
+        assert t >= get_calendar().latest_trading_day(_anchor())
     finally:
         store.close()
 
@@ -118,12 +128,9 @@ def test_target_uses_later_of_code_and_table_calendar():
     store = _store_with_calendar(today)
     try:
         t = _target(store)
-        expected = max(
-            get_calendar().latest_trading_day(today),
-            get_calendar().latest_trading_day(
-                today if __import__("datetime").datetime.now().hour >= 15
-                else today - timedelta(days=1)),
-        )
+        # 库内日历虽写到 today，但查询带 `date <= anchor`：凌晨 anchor 是
+        # 上一交易日，所以库内可用上限也是 latest_trading_day(anchor)。
+        expected = get_calendar().latest_trading_day(_anchor())
         assert t == expected, f"{t} != {expected}"
     finally:
         store.close()

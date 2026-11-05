@@ -88,6 +88,14 @@ class WriteUnavailable(RuntimeError):
     """
 
 
+class GatewayUnavailable(RuntimeError):
+    """DB 网关暂时不可用（进程崩溃/重启窗口期）。
+
+    与 `WriteUnavailable` 一样属于**基础设施临时故障**，不是数据源故障：
+    调度器不能把它计入 consecutive_failed，否则 20 次就会误判"源宕机"。
+    """
+
+
 class QueryResult:
     """已物化的查询结果。
 
@@ -511,7 +519,44 @@ class DuckDBStore:
             self._idle_release_seconds = _IDLE_RELEASE_DEFAULT_SECONDS
         self._last_used = time.monotonic()
 
-    def connect(self, timeout: Optional[float] = None) -> duckdb.DuckDBPyConnection:
+        # 单进程 DB 网关：生产库的所有访问走本地 RPC，网关是唯一的文件持有者，
+        # 读写请求在网关内按毫秒级排队 —— 根治「写期间不能读」。
+        # 只有配置里的那个库才启用；临时库 / 测试库仍走直连，避免 60+ 测试
+        # 文件每个都拉起一个常驻进程。
+        from pa_mcp.data.db_gateway import GatewayClient, should_use_gateway
+        self._gateway: Optional[GatewayClient] = None
+        if should_use_gateway(self.db_path):
+            from pa_mcp.config import get_settings
+            cfg = get_settings().database
+            self._gateway = GatewayClient(
+                self.db_path,
+                startup_timeout=float(getattr(
+                    cfg, "gateway_startup_timeout_seconds", 20.0)),
+                idle_shutdown_seconds=float(getattr(
+                    cfg, "gateway_idle_shutdown_seconds", 0.0)),
+            )
+            # 客户端不持有连接；空闲释放对它没有意义
+            self._idle_release_seconds = 0.0
+
+    def _gw(self, op: str, **args):
+        """走网关执行一次操作；把远端异常按原类型还原。
+
+        `WriteUnavailable` 必须还原成原类型 —— 调度器靠 isinstance 区分
+        「写锁被占」和「数据源故障」，串成普通 RuntimeError 会退回误判。
+        """
+        from pa_mcp.data.db_gateway import GatewayCallError
+        try:
+            return self._gateway.call(op, **args)
+        except GatewayCallError as e:
+            if e.remote_type == "WriteUnavailable":
+                raise WriteUnavailable(e.remote_error) from None
+            if e.remote_type == "ValueError":
+                raise ValueError(e.remote_error) from None
+            if e.remote_type == "GatewayUnavailable":
+                raise GatewayUnavailable(f"数据库网关不可用：{e.remote_error}") from None
+            raise RuntimeError(f"{e.remote_type}: {e.remote_error}") from None
+
+    def connect(self, timeout: Optional[float] = None):
         """Get or create a database connection (线程安全).
 
         DuckDB 单文件是**进程级排他锁**：UI / MCP Server / 数据调度器（或
@@ -528,6 +573,12 @@ class DuckDBStore:
         暂时不可用时只影响单次调用，不会拖垮整个服务（MCP Server 启动失败
         等于该会话所有工具消失）。
         """
+        if self._gateway is not None:
+            # 网关模式下「连接」只是确认网关在线。返回 self 而不是 duckdb 连接：
+            # 外部调用方只用 connect() 做预热，从不使用返回值；self 同样具备
+            # execute/query_df，误用时也能正常工作。
+            self._gw("ping")
+            return self
         with self._lock:
             if self._conn is not None:
                 return self._conn
@@ -625,6 +676,8 @@ class DuckDBStore:
 
     def is_writable(self) -> bool:
         """Whether this store can execute DDL/DML (线程安全)."""
+        if self._gateway is not None:
+            return bool(self._gw("is_writable"))
         with self._lock:
             self.connect()
             return not self.read_only
@@ -637,6 +690,10 @@ class DuckDBStore:
         不检查，就会把上千只标的逐个 no-op 一遍然后报「成功 0 行」，
         表现为「cron 状态 ok、数据却一天没动」的静默失败。
         """
+        if self._gateway is not None:
+            # 网关是唯一持有者，不存在"被别的进程降级成只读"这回事
+            return bool(self._gw("ensure_writable",
+                                 wait_seconds=float(wait_seconds)))
         budget = max(0.0, float(wait_seconds))
         deadline = time.monotonic() + budget
         attempt = 0
@@ -693,7 +750,13 @@ class DuckDBStore:
                     + _update_in_progress_hint())
 
     def close(self) -> None:
-        """Close the database connection (线程安全)."""
+        """Close the database connection (线程安全).
+
+        网关模式下是 **no-op**：连接属于共享的网关进程，某个客户端调用
+        close()（很多工具在 finally 里这么做）绝不能把大家的库关掉。
+        """
+        if self._gateway is not None:
+            return
         with self._lock:
             if self._conn is not None:
                 self._conn.close()
@@ -704,6 +767,8 @@ class DuckDBStore:
 
     def _touch(self) -> None:
         """标记刚刚使用过（调用方需已持有 self._lock）。"""
+        if self._gateway is not None:
+            return
         self._last_used = time.monotonic()
         if self._idle_release_seconds > 0:
             _register_for_idle_release(self)
@@ -715,6 +780,8 @@ class DuckDBStore:
         进程）永远拿不到写锁 —— 这正是"K 线时常更新不了"的直接成因之一。
         关闭是安全的：下一个操作会自动 connect() 重开。
         """
+        if self._gateway is not None:
+            return False
         idle = self._idle_release_seconds
         if idle <= 0:
             return False
@@ -806,6 +873,8 @@ class DuckDBStore:
         返回值故意不是 duckdb 连接：连接非线程安全，锁外取数会和别的线程
         串台（详见 QueryResult 的说明）。需要 DataFrame 时用 `.df()`。
         """
+        if self._gateway is not None:
+            return QueryResult(self._gw("execute", sql=sql, params=params))
         with self._lock:
             self._touch()
             conn = self.connect()
@@ -822,10 +891,14 @@ class DuckDBStore:
         整个取数过程都在锁内完成 —— 旧实现在锁外调用 `.df()`，并发时可能拿到
         另一个线程的结果。
         """
+        if self._gateway is not None:
+            return self._gw("query_df", sql=sql, params=params)
         return self.execute(sql, params).df()
 
     def _get_table_columns(self, table_name: str) -> list[str]:
         """Get the column names of an existing table in DuckDB (线程安全)."""
+        if self._gateway is not None:
+            return list(self._gw("_get_table_columns", table_name=table_name))
         with self._lock:
             conn = self.connect()
             result = conn.execute(
@@ -893,6 +966,9 @@ class DuckDBStore:
             df: DataFrame to insert
             mode: 'append' (default) or 'replace'
         """
+        if self._gateway is not None:
+            self._gw("insert_df", table_name=table_name, df=df, mode=mode)
+            return
         with self._lock:
             self._touch()
             self.connect()
@@ -940,6 +1016,9 @@ class DuckDBStore:
         Creates _new table, inserts data with explicit column mapping,
         then renames for zero-downtime swap.
         """
+        if self._gateway is not None:
+            self._gw("swap_table", table_name=table_name, df=df)
+            return
         with self._lock:
             self._touch()
             self.connect()
@@ -996,6 +1075,8 @@ class DuckDBStore:
 
     def table_exists(self, table_name: str) -> bool:
         """Check if a table exists (线程安全)."""
+        if self._gateway is not None:
+            return bool(self._gw("table_exists", table_name=table_name))
         with self._lock:
             self._touch()
             conn = self.connect()
@@ -1007,6 +1088,8 @@ class DuckDBStore:
 
     def row_count(self, table_name: str) -> int:
         """Get approximate row count for a table (线程安全)."""
+        if self._gateway is not None:
+            return int(self._gw("row_count", table_name=table_name))
         with self._lock:
             self._touch()
             conn = self.connect()
@@ -1015,6 +1098,9 @@ class DuckDBStore:
 
     def get_latest_date(self, table_name: str, date_col: str = "date") -> Optional[str]:
         """Get the latest date in a table (线程安全)."""
+        if self._gateway is not None:
+            return self._gw("get_latest_date", table_name=table_name,
+                            date_col=date_col)
         with self._lock:
             self._touch()
             conn = self.connect()

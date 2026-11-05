@@ -26,6 +26,12 @@ database:
   # 空闲释放连接（秒）。DuckDB 单文件排他锁，MCP Server 长期握着连接会让
   # 数据调度器拿不到写锁（"K 线更新不了"的直接成因）。0=永不释放。
   idle_release_seconds: 60.0
+  # gateway = 单进程 DB 网关：唯一持有 DuckDB 文件，其余进程走本地 RPC，
+  #   读请求只等一次 insert 的毫秒级时间，不再等整条 20 分钟管线（根治
+  #   "写期间不能读"）。direct = 各进程直连（旧行为，仅回退用）。
+  mode: gateway
+  gateway_startup_timeout_seconds: 20.0
+  gateway_idle_shutdown_seconds: 0.0  # 0=常驻；客户端会在网关挂掉时自动重拉起
 
 cache:
   backend: memory  # memory | redis | none

@@ -228,6 +228,36 @@ async def test_write_lock_exhaustion_fails_phase_explicitly(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_gateway_restart_does_not_look_like_source_failure(monkeypatch):
+    """网关重启窗口期的失败同样要重试，不能误判"源宕机"整段丢弃。"""
+    from pa_mcp.data.store import GatewayUnavailable
+
+    store = _make_store_with_pending(SYMS)
+    src = _FakeKlineSource(delay=0.01)
+    router = DataSourceRouter([("fake", src)])
+    sch = DataUpdateScheduler(store, data_router=router)
+    monkeypatch.setattr(sch, "_kline_concurrency", staticmethod(lambda: 2))
+
+    real_insert = store.insert_df
+    remaining = {"n": 2}
+
+    def flaky_insert(*args, **kwargs):
+        if remaining["n"] > 0:
+            remaining["n"] -= 1
+            raise GatewayUnavailable("网关重启中（测试）")
+        return real_insert(*args, **kwargs)
+
+    monkeypatch.setattr(store, "insert_df", flaky_insert)
+    updated = await sch._update_daily_kline(force_full=False)
+    assert updated > 0
+    n = store.query_df(
+        "SELECT COUNT(DISTINCT symbol) c FROM kline_daily "
+        "WHERE date >= DATE '2026-09-11'", [])["c"][0]
+    assert n == len(SYMS)
+    store.close()
+
+
+@pytest.mark.asyncio
 async def test_failed_write_does_not_advance_checkpoint(monkeypatch):
     """写库失败绝不能写 checkpoint —— 否则次日被判"已更新"永久跳过。"""
     from pa_mcp.data.store import WriteUnavailable

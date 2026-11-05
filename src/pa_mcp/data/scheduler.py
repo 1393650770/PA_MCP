@@ -24,7 +24,7 @@ import pandas as pd
 import structlog
 
 from pa_mcp.data.quality import DataValidator, ValidationReport
-from pa_mcp.data.store import WriteUnavailable
+from pa_mcp.data.store import WriteUnavailable, GatewayUnavailable
 
 logger = structlog.get_logger(__name__)
 
@@ -670,10 +670,10 @@ class DataUpdateScheduler:
                     consecutive_failed = 0
                     lock_attempts = 0
                     lock_busy_since = None
-                except WriteUnavailable as e:
-                    # 写锁被其他进程占着：**不是**数据源故障。把标的放回队列
+                except (WriteUnavailable, GatewayUnavailable) as e:
+                    # 写锁被占 / 网关重启窗口：**不是**数据源故障。把标的放回队列
                     # 稍后重试，且不计入 consecutive_failed —— 否则连续 20 次
-                    # 锁冲突会被误判成"源宕机"，整段标的直接丢弃（历史事故）。
+                    # 基础设施冲突会被误判成"源宕机"，整段标的直接丢弃（历史事故）。
                     # 熔断按**持续时间**判断，不按次数：4 个 worker 共享计数时，
                     # 十几秒的正常错峰冲突就能把次数打满。
                     lock_attempts += 1
@@ -681,8 +681,9 @@ class DataUpdateScheduler:
                         lock_busy_since = time.monotonic()
                     waited = time.monotonic() - lock_busy_since
                     logger.warning(
-                        "Kline write lock busy, retry later",
+                        "Kline infrastructure busy, retry later",
                         symbol=sym, attempt=lock_attempts,
+                        reason=type(e).__name__,
                         waited_seconds=round(waited, 1),
                         err=str(e)[:120],
                     )
@@ -784,9 +785,9 @@ class DataUpdateScheduler:
             # 部分行数），否则上层会以为"今天已经更新过"，再也不补 ——
             # 这正是"K 线停在几天前、所有自查却正常"的成因之一。
             raise WriteUnavailable(
-                f"日线阶段因写锁被占用中断：已写入 {updated} 行、"
-                f"仍有 {len(pending) - processed} 只未处理（目标日 "
-                f"{target.isoformat()}）。请在其他进程释放数据库后重跑。"
+                f"日线阶段因数据库暂时不可写中断（写锁被占或网关重启）："
+                f"已写入 {updated} 行、仍有 {len(pending) - processed} 只未处理"
+                f"（目标日 {target.isoformat()}）。请稍后重跑。"
             )
         return updated
 

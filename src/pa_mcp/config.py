@@ -58,6 +58,14 @@ class DatabaseSettings(BaseModel):
     # DuckDB 单文件排他锁：MCP Server 每个会话一个进程，进程长期握着连接时
     # 数据调度器就连读都读不了。空闲释放把锁让出去，下一个操作自动重开。
     idle_release_seconds: float = Field(default=60.0, ge=0.0, le=3600.0)
+    # gateway = 单进程 DB 网关（读写可并发，根治"写期间不能读"）；
+    # direct  = 各进程直连库文件（旧行为，仅作回退 / 单进程 CLI 用）。
+    mode: Literal["gateway", "direct"] = "gateway"
+    gateway_startup_timeout_seconds: float = Field(
+        default=20.0, ge=1.0, le=120.0)
+    # 网关空闲多久自动退出（秒）；0 = 常驻。客户端会在下次请求时自动拉起。
+    gateway_idle_shutdown_seconds: float = Field(
+        default=0.0, ge=0.0, le=86400.0)
 
 
 class SchedulerSettings(BaseModel):
