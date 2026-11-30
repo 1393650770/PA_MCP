@@ -106,6 +106,33 @@ async def test_eastmoney_parses_cn_and_us_index():
 
 
 @pytest.mark.asyncio
+async def test_eastmoney_realtime_host_fallback(monkeypatch):
+    """主域名断连时换镜像，不直接把整条主源判失败。"""
+    import pa_mcp.data.sources.realtime_adapter as ra
+
+    monkeypatch.setattr(ra, "_em_realtime_host_index", 0)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host or ""
+        seen.append(host)
+        if host == "push2.eastmoney.com":
+            raise httpx.ConnectError(
+                "Server disconnected without sending a response.",
+                request=request,
+            )
+        return httpx.Response(200, json=_EM_PAYLOAD)
+
+    ad = RealtimeQuoteAdapter(client_factory=_factory(handler))
+    res = await ad.get_quotes(["600519"])
+    assert "push2delay.eastmoney.com" in seen
+    assert res["source"] == "eastmoney"
+    assert res["quotes"][0]["price"] == 1452.0
+    # 成功镜像置顶，下次不再先撞已断连的域名
+    assert ra._em_realtime_host_index == 1
+
+
+@pytest.mark.asyncio
 async def test_falls_back_to_tencent_when_eastmoney_missing():
     """东财缺标的 → 腾讯补齐（GBK 解码 + 美股字段布局）。"""
     def handler(request: httpx.Request) -> httpx.Response:

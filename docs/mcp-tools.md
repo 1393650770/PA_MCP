@@ -1,8 +1,8 @@
 # PA_MCP MCP 工具全览
 
-> 自动盘点：共 **120** 个 MCP 工具（与 UI 功能对等，新增工具自动入 pa_help）。研究参考，非投资建议。
+> 自动盘点：共 **128** 个 MCP 工具（与 UI 功能对等，新增工具自动入 pa_help）。研究参考，非投资建议。
 
-## 数据（20）
+## 数据（22）
 | 工具 | 说明 |
 |---|---|
 | `analyze_stock` | 个股综合分析（数据看板对等）：K线+实时估值+资金流+策略信号+缠论。 |
@@ -15,6 +15,8 @@
 | `get_market_overview` | Get current A-share market overview with key metrics. |
 | `get_market_sentiment` | Get current market sentiment assessment with position suggestion. |
 | `get_realtime_quote` | Get real-time stock quote with 5-level depth. |
+| `realtime_monitor` | 实时监控规则管理：add/remove/clear/list/check，支持涨跌幅阈值/价格上下破/冷却期，规则存 JSON 不写库。场内 ETF 与个股/美股同样支持。 |
+| `realtime_quotes` | 免费实时行情批量查询：东财主源→腾讯→新浪降级，支持 A 股/场内 ETF/港股/美股/指数，单次最多 50 只。 |
 | `get_stock_capital_flow` | 个股主力资金流：主力/超大单/大单/中单/小单净流入（东财独有数据）。 |
 | `get_stock_info` | Get stock basic info: name, industry, market cap, list date. |
 | `get_stock_name` | 股票代码 → 名称（DB优先+内置字典兜底）。 |
@@ -150,9 +152,10 @@
 | `scan_etf` | ETF 策略信号扫描（池 = 沪深 ETF 列表，与股票同等信号逻辑）。 |
 | `etf_backfill` | 批量回填 ETF K 线到本地库（扫描提速治本）。 |
 
-## 系统（8）
+## 系统（9）
 | 工具 | 说明 |
 |---|---|
+| `data_update_status` | 查询后台数据更新管线状态（detached 子进程）：阶段进度/行数/耗时；`run_daily_update` 调用后用它轮询，客户端超时不代表后台失败。 |
 | `data_quality_report` | 数据质量体检：表覆盖 + K 线完整性（OHLC 一致性/非正/NaN/缺口）。 |
 | `data_freshness_check` | 数据新鲜度体检：各表最新交易日 vs 应到达交易日 —— 日线 phase 被限流熔断会导致当天 K 线缺失却不报错，本工具显式暴露滞后（stale_trading_days）并给出补跑建议。 |
 | `pa_help` | Get a complete guide to PA_MCP — all tools, common workflows, and data |
@@ -162,4 +165,13 @@
 | `broker_status` | 📊 交易通道状态：当前模式（paper/qmt）、账户现金/持仓/盈亏。 |
 | `place_order` | 📤 下单（默认纸面账户，零风险；QMT 实盘需配置并开启总闸）。 | |
 
-*分类共 95 个；其余工具见 `pa_help` 动态清单。*
+## 量化风险模型（5）
+| 工具 | 说明 |
+|---|---|
+| `risk_portfolio_analyze` | 组合风险分析：波动/VaR/CVaR/最大回撤/欧拉风险贡献与行业聚合；协方差支持 Ledoit-Wolf 收缩。 |
+| `risk_compound_forecast` | 复利引擎：walk-forward 仓位决策（固定/分数Kelly/风险平价/目标波动）+ 未来蒙特卡洛终值分布、达成目标概率。 |
+| `risk_decision_impact` | 重大财务决策影响：注资/撤资/调仓/降杠杆等事件的历史反事实 + 未来配对模拟。 |
+| `risk_multiasset_forecast` | 股票+场内ETF+场外基金统一预测：GARCH+FHS 多期区间、校准概率、walk-forward 命中率/Brier/覆盖率；基金净值按 T+1 可得性后移。 |
+| `risk_lifecycle_forecast` | 财务生命周期：资产+负债+工资/支出/房贷/定投/退休提取等重大行为统一建模，输出净资产分布、目标概率、事件边际影响。 |
+
+*分类共 128 个；其余工具见 `pa_help` 动态清单。*

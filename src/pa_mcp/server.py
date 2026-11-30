@@ -455,6 +455,7 @@ async def realtime_quotes(symbols: str) -> dict[str, Any]:
     一次最多 50 只，逗号分隔。代码写法：
       A 股：600519 / sh600519 / 600519.SH（裸 000001 = 平安银行）
       北交所：920002 / bj920002
+      场内 ETF：510300 / sh510300 / 159915 / sz159915（沪 5xx / 深 1xx 自动识别）
       港股：hk00700 / 00700.HK
       美股：AAPL / usAAPL / AAPL.US（自动探测 NASDAQ/NYSE/AMEX）
       美股指数：DJIA / NDX / SPX
@@ -6575,6 +6576,382 @@ async def pa_help() -> dict[str, Any]:
         ],
         "generated_at": datetime.now().isoformat(),
     })
+
+
+# ---- MCP Tools: 量化风险模型（risklab）----
+# 全部把重计算丢进线程池，避免阻塞 MCP 事件循环（历史教训：同步出图会把服务卡死）。
+
+
+def _parse_symbols_arg(s: str) -> list[str]:
+    return [x.strip().upper() for x in re.split(r"[,，、\s]+", s or "") if x.strip()]
+
+
+@mcp.tool(annotations={"readOnlyHint": True, "idempotentHint": True})
+async def risk_portfolio_analyze(
+    symbols: str,
+    weights: str = "",
+    lookback: int = 500,
+    cov_method: str = "ledoit_wolf",
+) -> dict[str, Any]:
+    """组合风险分析：波动率/VaR/CVaR/最大回撤/风险贡献分解。
+
+    基于本地 kline_daily 构造对齐收益，协方差默认 Ledoit-Wolf 收缩。
+    返回每个标的的仓位占比 vs 风险贡献占比，以及行业风险聚合。
+
+    Args:
+        symbols: 逗号分隔代码，如 "600519,000001,510300"（支持场内 ETF）
+        weights: 可选 JSON 权重，如 '{"600519":0.4,"000001":0.6}'；空则等权
+        lookback: 回看交易日数（默认 500）
+        cov_method: sample / ewma / ledoit_wolf / oas
+    """
+    try:
+        def _work() -> dict:
+            from pa_mcp.risklab import PortfolioRiskModel, load_returns
+
+            syms = _parse_symbols_arg(symbols)
+            if not syms:
+                raise ValueError("symbols 不能为空")
+            panel = load_returns(syms, lookback=int(lookback))
+            model = PortfolioRiskModel(panel, cov_method=cov_method)
+            w = json.loads(weights) if weights else {s: 1.0 / len(syms) for s in syms}
+            rep = model.analyze(w, name="当前组合")
+            return {
+                "as_of": panel.as_of,
+                "observations": panel.n_obs,
+                "symbols": panel.symbols,
+                "metrics": rep.metrics,
+                "weights": {k: float(v) for k, v in rep.weights.items() if v > 1e-6},
+                "risk_contributions": {
+                    k: {"pct": float(r["pct"]), "component_vol": float(r["component_vol"])}
+                    for k, r in rep.contributions.iterrows()
+                },
+                "sector_risk": {k: float(v) for k, v in rep.sector_contributions["pct"].items()},
+                "cov_diagnostics": model.cov_info,
+            }
+
+        data = await asyncio.to_thread(_work)
+        return _response(data=data, source="risklab", freshness=data.get("as_of"))
+    except Exception as e:
+        logger.error("risk_portfolio_analyze failed", error=str(e))
+        return _response(success=False, error=str(e), error_type="INTERNAL_ERROR")
+
+
+@mcp.tool(annotations={"readOnlyHint": True, "idempotentHint": True})
+async def risk_compound_forecast(
+    symbols: str = "",
+    rule: str = "risk_parity",
+    lookback: int = 250,
+    rebalance: int = 21,
+    years: int = 5,
+    sims: int = 1500,
+    target: float = 0.0,
+) -> dict[str, Any]:
+    """复利引擎：walk-forward 仓位决策 + 未来蒙特卡洛终值分布。
+
+    每个决策点只用过去 lookback 天估计 mu/Sigma，不存在前视偏差。
+    仓位规则：fixed / fractional_kelly / kelly / risk_parity / target_vol。
+    输出几何收益、波动拖累、终值分位数、达成目标概率。
+
+    Args:
+        symbols: 逗号分隔代码；空则用一组默认 ETF+个股
+        rule: 仓位规则（默认 risk_parity）
+        lookback: 估计窗口交易日（默认 250）
+        rebalance: 再平衡间隔交易日（默认 21≈月，0=不再平衡）
+        years: 未来模拟年数（默认 5）
+        sims: 蒙特卡洛路径数（默认 1500）
+        target: 目标终值，0=不设
+    """
+    try:
+        def _work() -> dict:
+            from pa_mcp.risklab import (
+                CompoundingEngine, CompoundConfig, DecisionSimulator,
+                FinancialDecision, load_returns,
+            )
+
+            syms = _parse_symbols_arg(symbols) or [
+                "600519", "000001", "510300", "518880", "512800", "515180",
+            ]
+            panel = load_returns(syms, lookback=max(lookback * 3, 700))
+            cfg = CompoundConfig(
+                rule=rule, lookback=int(lookback), rebalance_every=int(rebalance)
+            )
+            # 历史 walk-forward（四方案对比）
+            engine = CompoundingEngine(panel)
+            comp, results = engine.compare_rules(
+                ["fixed", "fractional_kelly", "risk_parity", "target_vol"], cfg=cfg
+            )
+            historical = {
+                name: {
+                    "final_value": res.metrics["final_value"],
+                    "geometric_return_ann": res.metrics["geometric_return_ann"],
+                    "variance_drag": res.metrics["variance_drag"],
+                    "max_drawdown": res.metrics["max_drawdown"],
+                }
+                for name, res in results.items()
+            }
+            # 未来分布（无决策基线 + 可选目标）
+            sim = DecisionSimulator(panel, cfg)
+            future = sim.forward(
+                [], years=int(years), n_sim=int(sims),
+                target_value=float(target) if target else None,
+            )
+            return {
+                "as_of": panel.as_of,
+                "symbols": panel.symbols,
+                "historical_walkforward": historical,
+                "future": {
+                    "years": future["years"], "n_sim": future["n_sim"],
+                    "baseline": future["baseline"],
+                    "event_specs": future["event_specs"],
+                    "assumption": future["assumption"],
+                },
+                "note": "复利引擎不创造 alpha；无正期望收益源时只会更快亏钱。",
+            }
+
+        data = await asyncio.to_thread(_work)
+        return _response(data=data, source="risklab", freshness=data.get("as_of"))
+    except Exception as e:
+        logger.error("risk_compound_forecast failed", error=str(e))
+        return _response(success=False, error=str(e), error_type="INTERNAL_ERROR")
+
+
+@mcp.tool(annotations={"readOnlyHint": True, "idempotentHint": True})
+async def risk_decision_impact(
+    decisions: str,
+    symbols: str = "",
+    rule: str = "risk_parity",
+    years: int = 5,
+    sims: int = 1500,
+    target: float = 0.0,
+) -> dict[str, Any]:
+    """重大财务决策影响：历史反事实 + 未来配对模拟。
+
+    决策类型：capital_injection / capital_withdrawal / weight_shift /
+    max_exposure / max_weight / rebalance_every / target_vol / fee_bps / dd_policy。
+    历史反事实用真实后续行情；未来模拟基准与决策共用同一批 bootstrap 路径，
+    差异只来自决策本身。
+
+    Args:
+        decisions: JSON 数组，如 '[{"date":"2025-07-01","kind":"capital_injection","value":200000,"label":"追加本金"}]'
+                   日期也支持 "+1y" / "+6m" / "+90d"
+        symbols: 逗号分隔代码；空则用默认组合
+        rule: 基准仓位规则
+        years: 未来年数（默认 5）
+        sims: 路径数（默认 1500）
+        target: 目标终值，0=不设
+    """
+    try:
+        def _work() -> dict:
+            from pa_mcp.risklab import (
+                CompoundConfig, DecisionSimulator, FinancialDecision, load_returns,
+            )
+
+            raw = json.loads(decisions) if decisions else []
+            if not isinstance(raw, list):
+                raise ValueError("decisions 必须是 JSON 数组")
+            ds = [
+                FinancialDecision(
+                    date=str(d["date"]), kind=str(d["kind"]), value=d["value"],
+                    label=str(d.get("label", "")),
+                )
+                for d in raw
+            ]
+            syms = _parse_symbols_arg(symbols) or [
+                "600519", "000001", "510300", "518880", "512800", "515180",
+            ]
+            panel = load_returns(syms, lookback=max(250 * 3, 700))
+            cfg = CompoundConfig(rule=rule, lookback=250, rebalance_every=21)
+            sim = DecisionSimulator(panel, cfg)
+            impact = sim.historical(ds)
+            future = sim.forward(
+                ds, years=int(years), n_sim=int(sims),
+                target_value=float(target) if target else None,
+            )
+            return {
+                "as_of": panel.as_of,
+                "decisions": [d.describe() for d in ds],
+                "historical": {
+                    "baseline_final": impact.baseline.metrics["final_value"],
+                    "decision_final": impact.decision.metrics["final_value"],
+                    "delta_final": impact.delta_final,
+                    "delta_geometric": impact.delta_geometric,
+                    "events": impact.events,
+                },
+                "future": {
+                    "years": future["years"], "n_sim": future["n_sim"],
+                    "baseline": future["baseline"], "decision": future["decision"],
+                    "delta_terminal_p50": future["delta_terminal_p50"],
+                    "delta_prob_target": future["delta_prob_target"],
+                    "event_specs": future["event_specs"],
+                    "assumption": future["assumption"],
+                },
+                "note": "注资/撤资改变资金规模，不等于策略变好；年化收益按累计净投入计算。",
+            }
+
+        data = await asyncio.to_thread(_work)
+        return _response(data=data, source="risklab", freshness=data.get("as_of"))
+    except Exception as e:
+        logger.error("risk_decision_impact failed", error=str(e))
+        return _response(success=False, error=str(e), error_type="INTERNAL_ERROR")
+
+
+@mcp.tool(annotations={"readOnlyHint": True, "idempotentHint": True})
+async def risk_multiasset_forecast(
+    stocks: str = "601728,002415,510300,518880",
+    funds: str = "110022",
+    horizons: str = "1,5,20,60",
+    lookback: int = 250,
+    weights: str = "",
+) -> dict[str, Any]:
+    """多资产统计预测：股票 + 场内 ETF + 场外基金统一建模。
+
+    收益用 GARCH(1,1) + filtered historical simulation；场外基金净值 T+1 才可得，
+    收益已整体后移一日防前视偏差。输出多期收益区间、校准概率、VaR/CVaR，
+    以及 walk-forward 命中率/Brier/覆盖率（通常接近 50/50，这是诚实结果）。
+
+    Args:
+        stocks: 场内代码逗号分隔（默认 601728,002415,510300,518880）
+        funds: 场外基金代码逗号分隔（默认 110022）；空字符串表示不纳入
+        horizons: 预测期，逗号分隔交易日（默认 1,5,20,60）
+        lookback: 估计窗口（默认 250）
+        weights: 组合权重 JSON；空则对纳入资产等权
+    """
+    try:
+        def _work() -> dict:
+            from pa_mcp.risklab import (
+                MultiAssetForecaster, load_multiasset_panel,
+            )
+
+            syms = _parse_symbols_arg(stocks)
+            fund_codes = _parse_symbols_arg(funds)
+            hs = tuple(int(x) for x in horizons.split(",") if x.strip())
+            if not hs:
+                raise ValueError("horizons 不能为空")
+            rets, infos = load_multiasset_panel(
+                stock_symbols=syms, fund_codes=fund_codes, lookback=max(lookback * 2, 400)
+            )
+            model = MultiAssetForecaster(rets, infos, lookback=int(lookback))
+            validation = model.validate(horizons=hs, step=max(5, min(hs)))
+            cal = {h: getattr(v, "_calibration_map", {}) for h, v in validation.items()}
+            included = [i.symbol for i in infos if i.included]
+
+            w = json.loads(weights) if weights else {s: 1.0 / len(included) for s in included}
+            portfolio = {}
+            for h in hs:
+                pf, _ = model.portfolio_forecast(w, horizon=h, n_sim=10000)
+                portfolio[str(h)] = pf
+
+            return {
+                "as_of": rets.index[-1],
+                "observations": len(rets),
+                "assets": [i.to_dict() for i in infos],
+                "validation": {str(h): v.to_dict() for h, v in validation.items()},
+                "per_asset_forecast": {
+                    str(h): {
+                        s: model.predict(s, horizon=h, n_sim=3000, calibration=cal)[0].to_dict()
+                        for s in included
+                    }
+                    for h in hs
+                },
+                "portfolio_forecast": portfolio,
+                "note": "统计条件分布，非涨跌预测；命中率接近 50% 属正常。",
+            }
+
+        data = await asyncio.to_thread(_work)
+        return _response(data=data, source="risklab", freshness=data.get("as_of"))
+    except Exception as e:
+        logger.error("risk_multiasset_forecast failed", error=str(e))
+        return _response(success=False, error=str(e), error_type="INTERNAL_ERROR")
+
+
+@mcp.tool(annotations={"readOnlyHint": True, "idempotentHint": True})
+async def risk_lifecycle_forecast(
+    events: str = "",
+    stocks: str = "601728,002415,510300,518880",
+    funds: str = "110022",
+    weights: str = "",
+    years: int = 20,
+    sims: int = 2000,
+    target: float = 1000000.0,
+    initial_assets: float = 200000.0,
+    initial_cash: float = 50000.0,
+    initial_debt: float = 0.0,
+) -> dict[str, Any]:
+    """财务生命周期预测：资产 + 负债 + 重大财务行为统一建模。
+
+    月度步进，输出未来净资产分布、目标达成概率、资金耗尽概率、财务自由时间，
+    以及每个财务行为的边际影响（去掉该事件后的中位终值差）。
+
+    事件类型：salary / living_expense / bonus / dca / dividend /
+    lump_sum_income / lump_sum_expense / asset_purchase / asset_sale /
+    debt_take / debt_repay_extra / mortgage / tuition / rent_income /
+    tax / withdrawal_plan / retire。
+
+    Args:
+        events: JSON 数组；空则用内置示例（仅供演示，非真实财务状况）
+        stocks: 场内代码；funds: 场外基金代码
+        weights: 组合权重 JSON；空则等权
+        years: 预测年数（默认 20）；sims: 路径数（默认 2000）
+        target: 目标净资产（默认 100 万）
+        initial_assets / initial_cash / initial_debt: 初始资产负债
+    """
+    try:
+        def _work() -> dict:
+            from pa_mcp.risklab import (
+                FinancialEvent, LifeCycleConfig, LifeCycleSimulator,
+                load_multiasset_panel,
+            )
+
+            raw = json.loads(events) if events else []
+            if not isinstance(raw, list):
+                raise ValueError("events 必须是 JSON 数组")
+            evs = [
+                FinancialEvent(
+                    kind=str(d["kind"]), amount=float(d.get("amount", 0)),
+                    date=d.get("date"), every_months=int(d.get("every_months", 1)),
+                    start_date=d.get("start_date"), end_date=d.get("end_date"),
+                    rate=float(d.get("rate", 0)), term_months=int(d.get("term_months", 0)),
+                    inflation=float(d.get("inflation", 0)),
+                    months=tuple(int(x) for x in d.get("months", ())),
+                    label=str(d.get("label", "")),
+                )
+                for d in raw
+            ]
+            rets, infos = load_multiasset_panel(
+                stock_symbols=_parse_symbols_arg(stocks),
+                fund_codes=_parse_symbols_arg(funds), lookback=500,
+            )
+            w = json.loads(weights) if weights else {
+                s: 1.0 / len(rets.columns) for s in rets.columns
+            }
+            cfg = LifeCycleConfig(
+                initial_assets=float(initial_assets),
+                initial_cash=float(initial_cash),
+                initial_debt=float(initial_debt),
+                years=int(years), n_sim=int(sims),
+                target_net_worth=float(target),
+            )
+            sim = LifeCycleSimulator(rets, infos, w, cfg)
+            baseline = sim.run([], name="基准（无财务行为）")
+            impacts: dict[str, float] = {}
+            if evs:
+                full, impacts = sim.attribute(evs, name="完整情景")
+            else:
+                full = baseline
+            return {
+                "as_of": rets.index[-1],
+                "events": [e.describe() for e in evs] or ["（使用空事件基线）"],
+                "metrics": full.metrics,
+                "baseline_metrics": baseline.metrics,
+                "event_impacts": impacts,
+                "note": "示例事件非真实财务状况；不含税务细则/社保/房产估值，未连接下单或银行通道。",
+            }
+
+        data = await asyncio.to_thread(_work)
+        return _response(data=data, source="risklab", freshness=data.get("as_of"))
+    except Exception as e:
+        logger.error("risk_lifecycle_forecast failed", error=str(e))
+        return _response(success=False, error=str(e), error_type="INTERNAL_ERROR")
 
 
 # ---- MCP Resources ----

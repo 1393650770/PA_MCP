@@ -52,6 +52,18 @@ _US_INDEX = {
 # 东财美股交易所前缀（顺序 = 探测顺序：NASDAQ 标的最多）
 _US_EXCHANGES = (105, 106, 107)
 
+# 东财实时域有多个镜像。实测同一网络下任一域名都可能突然
+# "Server disconnected without sending a response"（HTTP 层直接断连），
+# 单点会让整个主源失效。成功过的域名置顶，避免每次都从头试。
+_EM_REALTIME_HOSTS = (
+    "push2.eastmoney.com",
+    "push2delay.eastmoney.com",
+    "1.push2.eastmoney.com",
+    "7.push2.eastmoney.com",
+    "82.push2.eastmoney.com",
+)
+_em_realtime_host_index = 0
+
 _last_request_at = 0.0
 _throttle_lock = asyncio.Lock()
 
@@ -338,18 +350,38 @@ class RealtimeQuoteAdapter:
     ) -> dict[str, dict]:
         if not secids:
             return {}
-        await _throttle()
-        resp = await client.get(
-            "https://push2.eastmoney.com/api/qt/ulist.np/get",
-            params={
-                "fltt": "2", "invt": "2",
-                "secids": ",".join(secids),
-                "fields": ("f2,f3,f4,f5,f6,f8,f9,f12,f13,f14,f15,f16,f17,f18,"
-                           "f20,f21,f23"),
-            },
-        )
-        resp.raise_for_status()
-        payload = resp.json() or {}
+        global _em_realtime_host_index
+        params = {
+            "fltt": "2", "invt": "2",
+            "secids": ",".join(secids),
+            "fields": ("f2,f3,f4,f5,f6,f8,f9,f12,f13,f14,f15,f16,f17,f18,"
+                       "f20,f21,f23"),
+        }
+        last_exc: Optional[Exception] = None
+        payload: dict = {}
+        for offset in range(len(_EM_REALTIME_HOSTS)):
+            idx = (_em_realtime_host_index + offset) % len(_EM_REALTIME_HOSTS)
+            host = _EM_REALTIME_HOSTS[idx]
+            try:
+                await _throttle()
+                resp = await client.get(
+                    f"https://{host}/api/qt/ulist.np/get", params=params,
+                )
+                resp.raise_for_status()
+                payload = resp.json() or {}
+            except Exception as e:  # noqa: BLE001 - 连接层错误才换镜像
+                last_exc = e
+                logger.debug("eastmoney realtime host failed",
+                             host=host, error=str(e)[:160])
+                continue
+            # 成功过就置顶，后续请求优先走它；rc=102/data=null 是"代码不匹配"
+            # 的正常响应（美股按交易所探测时必然出现），不能当成域名故障。
+            _em_realtime_host_index = idx
+            break
+        else:
+            raise last_exc or RuntimeError(
+                "no eastmoney realtime host available")
+
         data = payload.get("data") or {}
         diff = data.get("diff") or []
         if isinstance(diff, dict):  # 兼容老版返回结构
